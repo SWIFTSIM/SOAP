@@ -4067,7 +4067,7 @@ class PropertyTable:
             shape=1,
             dtype=np.float32,
             unit="dimensionless",
-            description="Bullock et al. (2001) spin parameter.",
+            description="Bullock et al. (2001) spin parameter, normalised by the circular velocity at the halo radius.",
             lossy_compression_filter="FMantissa9",
             dmo_property=True,
             particle_properties=[
