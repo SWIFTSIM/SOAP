@@ -548,9 +548,9 @@ class SOParticleData:
                 (self.mass[:, None] * np.cross(self.position, vrel)).sum(axis=0)
             )
             G = unyt.Unit("newton_G", registry=self.mass.units.registry)
-            return (
-                Ltot / np.sqrt(2.0 * G * self.Mtotpart**3 * self.SO_r)
-            ).to("dimensionless")
+            return (Ltot / np.sqrt(2.0 * G * self.Mtotpart**3 * self.SO_r)).to(
+                "dimensionless"
+            )
         return None
 
     @lazy_property
