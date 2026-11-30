@@ -1,19 +1,27 @@
 #!/bin/bash -l
 
 #SBATCH --cpus-per-task=1
-#SBATCH -o ./logs/descendant_info_%j.out
+#SBATCH -o ./logs/descendant_info/%x.out
 #SBATCH -p cosma8
 #SBATCH -A dp004
-#SBATCH -J DescendantInfo
+# Resources needed (cosma8, 1 TB/node), depends on particle number:
+#   N0752 and below: 1 node,  <30 min
+#   N1504:           1 node,  ~1.5 hours
+#   N3008:           2 nodes, 10 hours
 #SBATCH --nodes=1
-#SBATCH -t 00:30:00
+#SBATCH -t 03:00:00
 
 set -e
 
-# TODO: Set these values
+module purge
+module load python/3.12.4 gnu_comp/14.1.0 openmpi/5.0.3 parallel_hdf5/1.12.3
+source openmpi-5.0.3-hdf5-1.12.3-env/bin/activate
+
+# The run to process is passed as the job name, e.g.
+# sbatch -J L0100N1504/Thermal scripts/COLIBRE/compute_descendant_info.sh
+sim="${SLURM_JOB_NAME}"
 input_dir="/cosma8/data/dp004/colibre/Runs"
-output_dir="/cosma8/data/dp004/dc-mcgi1/COLIBRE"
-sim="L0025N0188/Thermal"
+output_dir="/cosma8/data/dp004/dc-mcgi1/COLIBRE/SOAP-DescendantInfo"
 final_snapnum=127
 
 hbt_basename="${input_dir}/${sim}/HBT-HERONS/sorted_catalogues/OrderedSubSnap_{snap_nr:03d}.hdf5"
