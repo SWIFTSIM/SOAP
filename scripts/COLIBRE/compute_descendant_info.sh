@@ -30,7 +30,7 @@ soap_basename="${input_dir}/${sim}/SOAP-HBT/halo_properties_{snap_nr:04d}"
 output_basename="${output_dir}/${sim}/SOAP-DescendantInfo/descendant_info_{snap_nr:04d}"
 
 # An output catalogue is written for every snapshot, even if there is no
-# SOAP catalogue. Where a SOAP catalogue does a cross check.
+# SOAP catalogue. Where a SOAP catalogue exists, the script does a cross check.
 # Remove --soap-basename to skip the comparison.
 mpirun -- python -u misc/compute_descendant_info.py \
   --hbt-basename ${hbt_basename} \
