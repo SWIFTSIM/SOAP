@@ -201,7 +201,9 @@ def compute_patch_properties(part_grnr, part_pos, part_mass, boxsize):
 
     # Total mass of each patch
     mass = np.zeros(nr_groups, dtype=np.float64)
-    psort.reduce_elements(mass, part_mass.astype(np.float64), idx, op=MPI.SUM, comm=comm)
+    psort.reduce_elements(
+        mass, part_mass.astype(np.float64), idx, op=MPI.SUM, comm=comm
+    )
 
     # Patches can be split by the periodic boundary, and can be a large
     # fraction of the box size. To find a reference point near the middle of
@@ -229,9 +231,7 @@ def compute_patch_properties(part_grnr, part_pos, part_mass, boxsize):
 
     # Centre of mass of each patch
     centre = np.zeros((nr_groups, 3), dtype=np.float64)
-    psort.reduce_elements(
-        centre, part_mass[:, None] * dx, idx, op=MPI.SUM, comm=comm
-    )
+    psort.reduce_elements(centre, part_mass[:, None] * dx, idx, op=MPI.SUM, comm=comm)
     centre = (centre / mass[:, None] + origin) % boxsize
     del dx, origin
 
@@ -354,9 +354,7 @@ def create_ic_patch_catalogue(args):
             print(f"  {k}: {v}")
 
     # Check output filenames are consistent with the target snapshot
-    if ("{file_nr}" in args.target_snapshot) != (
-        "{file_nr}" in args.output_membership
-    ):
+    if ("{file_nr}" in args.target_snapshot) != ("{file_nr}" in args.output_membership):
         abort(
             "The output membership filename must contain {file_nr} if "
             "(and only if) the target snapshot filename does"
@@ -373,7 +371,9 @@ def create_ic_patch_catalogue(args):
         (target_header, target_ptypes, ref_ptypes, memb_ptypes)
     )
     for ptype in args.ptypes:
-        if not (ptype in target_ptypes and ptype in ref_ptypes and ptype in memb_ptypes):
+        if not (
+            ptype in target_ptypes and ptype in ref_ptypes and ptype in memb_ptypes
+        ):
             abort(f"{ptype} is missing from one of the input files")
     boxsize = target_header["BoxSize"]
 
@@ -400,7 +400,9 @@ def create_ic_patch_catalogue(args):
     for ptype in target_ptypes:
         message(f"Processing {ptype}")
         # Number of particles in each file which are read/written by this rank
-        elements_per_file = target_snap.get_elements_per_file("ParticleIDs", group=ptype)
+        elements_per_file = target_snap.get_elements_per_file(
+            "ParticleIDs", group=ptype
+        )
         if ptype in args.ptypes:
             target_grnr, pos, mass, grnr = match_particles(
                 ptype, ref_snap, ref_memb, target_snap
