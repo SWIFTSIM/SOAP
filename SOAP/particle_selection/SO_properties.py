@@ -535,16 +535,22 @@ class SOParticleData:
         Spin parameter of all particles in the spherical overdensity.
 
         Computed as in Bullock et al. (2001):
-          lambda = |Ltot| / (sqrt(2) * M * v_max * R)
+          lambda = |Ltot| / (sqrt(2) * M * v_circ * R)
+        where v_circ = sqrt(G * M / R) is the circular velocity at the SO
+        radius, R. This gives
+          lambda = |Ltot| / sqrt(2 * G * M**3 * R)
         """
         if self.Mtotpart == 0:
             return None
-        if self.Vmax_soft > 0:
+        if self.SO_r > 0:
             vrel = self.velocity - self.vcom[None, :]
             Ltot = np.linalg.norm(
                 (self.mass[:, None] * np.cross(self.position, vrel)).sum(axis=0)
             )
-            return Ltot / (np.sqrt(2.0) * self.Mtotpart * self.SO_r * self.Vmax_soft)
+            G = unyt.Unit("newton_G", registry=self.mass.units.registry)
+            return (
+                Ltot / np.sqrt(2.0 * G * self.Mtotpart**3 * self.SO_r)
+            ).to("dimensionless")
         return None
 
     @lazy_property
