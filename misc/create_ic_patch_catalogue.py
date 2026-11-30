@@ -20,7 +20,9 @@ the initial conditions). It writes out:
     particles.
 
 SOAP can then be run on the target snapshot using these files, with
-"HaloFinder/type: FOF", to compute the BoundSubhalo properties of the patches.
+"HaloFinder/type: FOF", to compute the BoundSubhalo properties of the patches
+(but note that the particles in a patch are not bound to each other; this
+is just to make use of the existing SOAP infrastructure).
 
 Only the particle types passed with --ptypes are used. Particles of other
 types have GroupNr_bound=-1 in the output membership files. Particles must
@@ -47,6 +49,24 @@ split over multiple files. OUTPUT_CATALOGUE is the name of a single HDF5 file.
 The output includes every reference halo with particles of the selected
 types. To compute properties for only some of the patches, pass the
 --halo-indices-file argument to SOAP when running on the target snapshot.
+
+When running SOAP on the patches, the parameter file should contain:
+
+  HaloFinder:
+    type: FOF
+    filename: OUTPUT_CATALOGUE
+  GroupMembership:
+    filename: OUTPUT_MEMBERSHIP
+  SubhaloProperties:
+    properties:
+      # List the required BoundSubhalo properties here
+  calculations:
+    calculate_missing_properties: false
+
+and SOAP should be run with --dmo if only PartType1 was used. Only
+BoundSubhalo properties should be computed. The other halo types (SO,
+apertures, etc.) are not meaningful for the patches, so they should all be
+disabled.
 
 For a full list of optional arguments run:
   python create_ic_patch_catalogue.py -h
