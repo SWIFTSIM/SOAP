@@ -155,14 +155,15 @@ def match_particles(ptype, ref_snap, ref_memb, target_snap):
     nr_bound = comm.allreduce(ref_ids.shape[0])
     message(f"  Number of bound particles in reference snapshot: {nr_bound}")
 
-    # Read the target particles
-    target_data = target_snap.read(
-        ("ParticleIDs", "Coordinates", mass_dataset(ptype)), ptype
-    )
+    # Read the target particle IDs. The positions and masses are read after
+    # the matching, so they are not in memory at the same time as the
+    # buffers used for matching.
+    target_ids = target_snap.read(("ParticleIDs",), ptype)["ParticleIDs"]
 
     # Find each target particle in the reference particles
     message(f"  Matching particle IDs")
-    ptr = psort.parallel_match(target_data["ParticleIDs"], ref_ids, comm=comm)
+    ptr = psort.parallel_match(target_ids, ref_ids, comm=comm)
+    del target_ids
     matched = ptr >= 0
     target_grnr = -np.ones(ptr.shape[0], dtype=np.int64)
     target_grnr[matched] = psort.fetch_elements(ref_grnr, ptr[matched], comm=comm)
@@ -176,72 +177,161 @@ def match_particles(ptype, ref_snap, ref_memb, target_snap):
             "in the target snapshot"
         )
 
-    pos = target_data["Coordinates"][matched]
-    mass = target_data[mass_dataset(ptype)][matched]
+    # Read the positions and masses of the target particles, and keep the ones
+    # which are bound to a halo. MultiFile.read() distributes the particles
+    # between ranks in the same way as when reading the IDs above, provided
+    # the datasets have the same length in every file, which is checked here.
+    def read_matched(name):
+        arr = target_snap.read((name,), ptype)[name]
+        bad = arr is None or arr.shape[0] != matched.shape[0]
+        if comm.allreduce(bad, op=MPI.LOR):
+            abort(f"{ptype}/{name} is missing or differs in length from ParticleIDs")
+        return arr[matched]
+
+    pos = read_matched("Coordinates")
+    mass = read_matched(mass_dataset(ptype))
     grnr = target_grnr[matched]
     return target_grnr, pos, mass, grnr
 
 
-def compute_patch_properties(part_grnr, part_pos, part_mass, boxsize):
+def exchange_particles(particles, dest_rank):
+    """
+    Send each particle to the rank given by dest_rank. particles is a dict of
+    arrays with one element (or row) per particle. The arrays are removed from
+    the dict as they are sent, to limit memory use. Returns a dict of the
+    arrays received by this rank.
+    """
+    order = np.argsort(dest_rank)
+    send_count = np.bincount(dest_rank, minlength=comm_size).astype(np.int64)
+    send_offset = np.cumsum(send_count) - send_count
+    recv_count = np.empty(comm_size, dtype=np.int64)
+    comm.Alltoall(send_count, recv_count)
+    recv_offset = np.cumsum(recv_count) - recv_count
+    nr_recv = np.sum(recv_count)
+
+    received = {}
+    for name in list(particles):
+        sendbuf = particles.pop(name)[order]
+        recvbuf = np.empty((nr_recv,) + sendbuf.shape[1:], dtype=sendbuf.dtype)
+        # Number of values per particle (e.g. 3 for positions)
+        nvalues = int(np.prod(sendbuf.shape[1:]))
+        psort.my_alltoallv(
+            sendbuf.reshape(-1),
+            nvalues * send_count,
+            nvalues * send_offset,
+            recvbuf.reshape(-1),
+            nvalues * recv_count,
+            nvalues * recv_offset,
+            comm=comm,
+        )
+        del sendbuf
+        received[name] = recvbuf
+    return received
+
+
+def compute_patch_properties(particles, boxsize):
     """
     Compute the properties of each patch from the particles it contains.
+    particles is a dict with the group index ("grnr"), position ("pos") and
+    mass ("mass") of the particles on this rank. The arrays are removed from
+    the dict, to limit memory use.
+
+    All the particles of each patch are sent to a single rank, so the
+    properties can then be computed without further communication.
 
     Returns arrays (distributed over ranks) of the group index, number of
     particles, total mass, centre of mass, and the distance from the centre
     to the furthest particle.
     """
+    boxsize = np.broadcast_to(np.asarray(boxsize, dtype=np.float64), (3,))
 
-    # Find the unique group indexes and the number of particles in each
+    # Find the unique group indexes and the number of particles in each. The
+    # result is sorted by group index and distributed over the ranks.
     group_ids, sizes = psort.parallel_unique(
-        part_grnr, comm=comm, return_counts=True, repartition_output=True
+        particles["grnr"], comm=comm, return_counts=True, repartition_output=True
     )
-    idx = psort.parallel_match(part_grnr, group_ids, comm=comm)
-    assert np.all(idx >= 0)
+
+    # Assign each group to a rank, such that each rank has a contiguous range
+    # of group indexes and roughly the same number of particles. A single
+    # group with more particles than this average will still go to one rank.
+    nr_parts_local = np.sum(sizes)
+    nr_parts_total = comm.allreduce(nr_parts_local)
+    parts_before = comm.scan(nr_parts_local) - nr_parts_local
+    first_part = parts_before + np.cumsum(sizes) - sizes
+    parts_per_rank = max(nr_parts_total / comm_size, 1.0)
+    group_rank = np.minimum(
+        (first_part // parts_per_rank).astype(np.int64), comm_size - 1
+    )
+    del sizes, first_part
+
+    # Find the lowest group index assigned to each rank, or to any later rank
+    # if a rank is assigned no groups
+    max_id = np.iinfo(np.int64).max
+    first_on_rank = np.searchsorted(group_rank, np.arange(comm_size), side="left")
+    local_first_group = np.full(comm_size, max_id, dtype=np.int64)
+    has_group = first_on_rank < group_ids.shape[0]
+    local_first_group[has_group] = group_ids[first_on_rank[has_group]]
+    first_group = np.empty(comm_size, dtype=np.int64)
+    comm.Allreduce(local_first_group, first_group, op=MPI.MIN)
+    del group_ids, group_rank, first_on_rank, local_first_group, has_group
+
+    # Send each particle to the rank which has its group
+    dest_rank = np.searchsorted(first_group, particles["grnr"], side="right") - 1
+    particles = exchange_particles(particles, dest_rank)
+    del dest_rank
+    part_pos = particles["pos"]
+    part_mass = particles["mass"]
+
+    # Find the groups on this rank, and the index of each particle's group
+    group_ids, idx, sizes = np.unique(
+        particles.pop("grnr"), return_inverse=True, return_counts=True
+    )
     nr_groups = group_ids.shape[0]
 
     # Total mass of each patch
-    mass = np.zeros(nr_groups, dtype=np.float64)
-    psort.reduce_elements(
-        mass, part_mass.astype(np.float64), idx, op=MPI.SUM, comm=comm
-    )
+    mass = np.bincount(idx, weights=part_mass, minlength=nr_groups)
+    if comm.allreduce(np.any(mass <= 0), op=MPI.LOR):
+        abort("Found a patch with zero or negative mass")
 
-    # Patches can be split by the periodic boundary, and can be a large
-    # fraction of the box size. To find a reference point near the middle of
-    # each patch we treat each coordinate as an angle around the box, and
-    # compute the mass weighted circular mean. This is only used as the
-    # origin for the centre of mass calculation below.
-    angle = 2 * np.pi * part_pos / boxsize
-    sin_sum = np.zeros((nr_groups, 3), dtype=np.float64)
-    cos_sum = np.zeros((nr_groups, 3), dtype=np.float64)
-    psort.reduce_elements(
-        sin_sum, part_mass[:, None] * np.sin(angle), idx, op=MPI.SUM, comm=comm
-    )
-    psort.reduce_elements(
-        cos_sum, part_mass[:, None] * np.cos(angle), idx, op=MPI.SUM, comm=comm
-    )
-    del angle
-    origin = (np.arctan2(sin_sum, cos_sum) % (2 * np.pi)) * boxsize / (2 * np.pi)
-    del sin_sum, cos_sum
+    centre = np.empty((nr_groups, 3), dtype=np.float64)
+    part_radius2 = np.zeros(part_mass.shape[0], dtype=np.float64)
+    for dim in range(3):
+        # Patches can be split by the periodic boundary, and can be a large
+        # fraction of the box size. To find a reference point near the middle
+        # of each patch we treat each coordinate as an angle around the box,
+        # and compute the mass weighted circular mean. This is only used as
+        # the origin for the centre of mass calculation below.
+        angle = 2 * np.pi * part_pos[:, dim] / boxsize[dim]
+        sin_sum = np.bincount(
+            idx, weights=part_mass * np.sin(angle), minlength=nr_groups
+        )
+        cos_sum = np.bincount(
+            idx, weights=part_mass * np.cos(angle), minlength=nr_groups
+        )
+        del angle
+        origin = (np.arctan2(sin_sum, cos_sum) % (2 * np.pi)) * (
+            boxsize[dim] / (2 * np.pi)
+        )
+        del sin_sum, cos_sum
 
-    # Positions relative to the reference point. These are correct if all the
-    # particles are within boxsize/2 of it, which is checked below.
-    part_origin = psort.fetch_elements(origin, idx, comm=comm)
-    dx = periodic_wrap(part_pos - part_origin, boxsize)
-    del part_origin
+        # Positions relative to the reference point. These are correct if all
+        # the particles are within boxsize/2 of it, which is checked below.
+        dx = periodic_wrap(part_pos[:, dim] - origin[idx], boxsize[dim])
 
-    # Centre of mass of each patch
-    centre = np.zeros((nr_groups, 3), dtype=np.float64)
-    psort.reduce_elements(centre, part_mass[:, None] * dx, idx, op=MPI.SUM, comm=comm)
-    centre = (centre / mass[:, None] + origin) % boxsize
-    del dx, origin
+        # Centre of mass of each patch
+        centre_sum = np.bincount(idx, weights=part_mass * dx, minlength=nr_groups)
+        centre[:, dim] = (centre_sum / mass + origin) % boxsize[dim]
+        del dx, origin, centre_sum
+
+        # Contribution to the distance of each particle from the centre
+        dx = periodic_wrap(part_pos[:, dim] - centre[idx, dim], boxsize[dim])
+        part_radius2 += dx**2
+        del dx
 
     # Distance from the centre of mass to the furthest particle
-    part_centre = psort.fetch_elements(centre, idx, comm=comm)
-    dx = periodic_wrap(part_pos - part_centre, boxsize)
-    part_radius = np.sqrt(np.sum(dx**2, axis=1))
-    del dx, part_centre
     radius = np.zeros(nr_groups, dtype=np.float64)
-    psort.reduce_elements(radius, part_radius, idx, op=np.maximum, comm=comm)
+    np.maximum.at(radius, idx, np.sqrt(part_radius2))
+    del part_radius2, idx, part_pos, part_mass, particles
 
     # SOAP wraps particle positions to within boxsize/2 of the halo centre,
     # so it can't process patches which extend further than this
@@ -438,13 +528,17 @@ def create_ic_patch_catalogue(args):
 
     # Compute the properties of the patches
     message("Computing patch properties")
-    part_grnr = np.concatenate(part_grnr)
-    part_pos = np.concatenate(part_pos).astype(np.float64)
-    part_mass = np.concatenate(part_mass).astype(np.float64)
-    group_ids, sizes, mass, centre, radius = compute_patch_properties(
-        part_grnr, part_pos, part_mass, boxsize
-    )
+    # Pass the particles in a dict, so the arrays can be freed as they are used
+    particles = {
+        "grnr": np.concatenate(part_grnr),
+        "pos": np.concatenate(part_pos).astype(np.float64),
+        "mass": np.concatenate(part_mass).astype(np.float64),
+    }
     del part_grnr, part_pos, part_mass
+    group_ids, sizes, mass, centre, radius = compute_patch_properties(
+        particles, boxsize
+    )
+    del particles
 
     # Gather the catalogue on rank 0 and write it out
     data = {
