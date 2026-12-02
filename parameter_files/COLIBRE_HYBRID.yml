@@ -386,6 +386,10 @@ ProjectedApertureProperties:
     ProjectedGasInertiaTensorReduced: false
     ProjectedGasInertiaTensorNoniterative: general
     ProjectedGasInertiaTensorReducedNoniterative: general
+    ProjectedDarkMatterInertiaTensor: false
+    ProjectedDarkMatterInertiaTensorReduced: false
+    ProjectedDarkMatterInertiaTensorNoniterative: false
+    ProjectedDarkMatterInertiaTensorReducedNoniterative: false
     ProjectedStellarInertiaTensor: false
     ProjectedStellarInertiaTensorReduced: false
     ProjectedStellarInertiaTensorNoniterative: general

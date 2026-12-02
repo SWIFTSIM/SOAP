@@ -934,6 +934,71 @@ class SingleProjectionProjectedApertureParticleData:
         vcom_dm = (self.dm_mass_fraction * proj_vdm).sum()
         return np.sqrt((self.dm_mass_fraction * (proj_vdm - vcom_dm) ** 2).sum())
 
+    def dm_inertia_tensor(self, **kwargs) -> unyt.unyt_array:
+        """
+        Helper function for calculating projected DM inertia tensors
+        """
+        mass = self.part_props.mass[self.part_props.types == 1]
+        position = self.part_props.position[self.part_props.types == 1]
+        return get_projected_inertia_tensor_mass_weighted(
+            mass, position, self.iproj, self.aperture_radius, **kwargs
+        )
+
+    @lazy_property
+    def ProjectedDarkMatterInertiaTensor(self) -> unyt.unyt_array:
+        """
+        Inertia tensor of the DM mass distribution in projection.
+        Computed iteratively using an ellipse with area equal to that of a circle with radius
+        equal to the aperture radius. Only considers bound particles within the projected aperture.
+        """
+        if self.Mdm == 0:
+            return None
+        return self.dm_inertia_tensor()
+
+    @lazy_property
+    def ProjectedDarkMatterInertiaTensorReduced(self) -> unyt.unyt_array:
+        """
+        Reduced inertia tensor of the DM mass distribution in projection.
+        Computed iteratively using an ellipse with area equal to that of a circle with radius
+        equal to the aperture radius. Only considers bound particles within the projected aperture.
+        """
+        if self.Mdm == 0:
+            return None
+        return self.dm_inertia_tensor(reduced=True)
+
+    @lazy_property
+    def ProjectedDarkMatterInertiaTensorNoniterative(self) -> unyt.unyt_array:
+        """
+        Inertia tensor of the DM mass distribution in projection.
+        Computed using all bound DM particles within the projected aperture.
+        """
+        if self.Mdm == 0:
+            return None
+        return get_projected_inertia_tensor_mass_weighted(
+            self.proj_mass_dm,
+            self.proj_pos_dm,
+            self.iproj,
+            self.aperture_radius,
+            max_iterations=1,
+        )
+
+    @lazy_property
+    def ProjectedDarkMatterInertiaTensorReducedNoniterative(self) -> unyt.unyt_array:
+        """
+        Reduced inertia tensor of the DM mass distribution in projection.
+        Computed using all bound DM particles within the projected aperture.
+        """
+        if self.Mdm == 0:
+            return None
+        return get_projected_inertia_tensor_mass_weighted(
+            self.proj_mass_dm,
+            self.proj_pos_dm,
+            self.iproj,
+            self.aperture_radius,
+            reduced=True,
+            max_iterations=1,
+        )
+
     @lazy_property
     def star_mass_fraction(self) -> unyt.unyt_array:
         """
@@ -1633,18 +1698,22 @@ class ProjectedApertureProperties(HaloProperty):
         "MostMassiveBlackHoleFormationScalefactor": False,
         "ProjectedTotalInertiaTensor": True,
         "ProjectedGasInertiaTensor": True,
+        "ProjectedDarkMatterInertiaTensor": True,
         "ProjectedStellarInertiaTensor": True,
         "ProjectedStellarInertiaTensorLuminosityWeighted": True,
         "ProjectedTotalInertiaTensorReduced": True,
         "ProjectedGasInertiaTensorReduced": True,
+        "ProjectedDarkMatterInertiaTensorReduced": True,
         "ProjectedStellarInertiaTensorReduced": True,
         "ProjectedStellarInertiaTensorReducedLuminosityWeighted": True,
         "ProjectedTotalInertiaTensorNoniterative": False,
         "ProjectedGasInertiaTensorNoniterative": False,
+        "ProjectedDarkMatterInertiaTensorNoniterative": False,
         "ProjectedStellarInertiaTensorNoniterative": False,
         "ProjectedStellarInertiaTensorNoniterativeLuminosityWeighted": False,
         "ProjectedTotalInertiaTensorReducedNoniterative": False,
         "ProjectedGasInertiaTensorReducedNoniterative": False,
+        "ProjectedDarkMatterInertiaTensorReducedNoniterative": False,
         "ProjectedStellarInertiaTensorReducedNoniterative": False,
         "ProjectedStellarInertiaTensorReducedNoniterativeLuminosityWeighted": False,
         "HydrogenMass": False,
