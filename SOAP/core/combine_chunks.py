@@ -117,8 +117,20 @@ def spatial_sort(halo_cofp, halo_index, cellgrid, comm):
     # of snap_length), and floor division with mixed units can put halos
     # which lie on a cell boundary in the wrong cell.
     cell_size = cellgrid.cell_size
-    cell_indices = halo_cofp.to(cell_size.units).value // cell_size.value
-    cell_indices = cell_indices.astype("int64")
+    origin = cellgrid.cell_origin.to(cell_size.units).value
+    if getattr(cellgrid, "zoom_in", False):
+        box = cellgrid.boxsize.to(cell_size.units).value
+        extent = cellgrid.grid_extent.to(cell_size.units).value
+        grid_centre = origin + 0.5 * extent
+        rel_c = (
+            (halo_cofp.to(cell_size.units).value - grid_centre + 0.5 * box) % box
+            - 0.5 * box
+            + 0.5 * extent
+        )
+        cell_indices = np.floor(rel_c / cell_size.value).astype("int64")
+    else:
+        cell_indices = (halo_cofp.to(cell_size.units).value - origin) // cell_size.value
+        cell_indices = cell_indices.astype("int64")
     assert cellgrid.dimension[0] >= cellgrid.dimension[1] >= cellgrid.dimension[2]
     # Assert that all halos are within the box
     if cell_indices.shape[0] > 0:
@@ -406,6 +418,8 @@ def combine_chunks(
                 "Time",
             ]:
                 header.attrs[attr] = cellgrid.swift_header_group[attr]
+            if "ZoomIn" in cellgrid.swift_header_group:
+                header.attrs["ZoomIn"] = cellgrid.swift_header_group["ZoomIn"]
             header.attrs["Code"] = "SOAP"
             header.attrs["Dimension"] = cellgrid.swift_header_group["Dimension"]
             header.attrs["NumFilesPerSnapshot"] = np.array([1], dtype="int32")
@@ -450,6 +464,10 @@ def combine_chunks(
             cells_metadata.attrs["nr_cells"] = cellgrid.nr_cells
             cell_size = cellgrid.cell_size.to("a*snap_length").value
             cells_metadata.attrs["size"] = cell_size
+            if getattr(cellgrid, "zoom_in", False):
+                cells_metadata.attrs["Origin"] = cellgrid.cell_origin.to(
+                    "a*snap_length"
+                ).value
             cells.create_dataset("Centres", data=cellgrid.cell_centres)
             cells.create_dataset("Counts/Subhalos", data=cell_counts)
             cells.create_dataset(
