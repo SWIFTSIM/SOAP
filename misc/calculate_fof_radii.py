@@ -294,7 +294,7 @@ if args.recalculate_centres:
         part_fof_mass = psort.fetch_elements(fof_mass, idx, comm=comm)
         # Add CoM contribution
         part_com = part_mass[:, None] * part_pos / part_fof_mass[:, None]
-        psort.reduce_elements(fof_centres, part_com, idx, op=MPI.SUM, comm=comm)
+        psort.reduce_elements(fof_centres, part_com, idx, op=np.add, comm=comm)
 
     # Undo the shift that we introduced when calculating the COM
     fof_centres = (fof_centres + fof_origin) % boxsize[None, :]
