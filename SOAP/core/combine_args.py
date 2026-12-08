@@ -27,6 +27,7 @@ COMMAND_LINE_ONLY_PARAMETERS = frozenset(
         "snipshot",
         "snapshot",
         "keep_scratch_files",
+        "reverse_match",
     )
 )
 

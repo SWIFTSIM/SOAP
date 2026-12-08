@@ -234,6 +234,7 @@ output html documentation describing the catalogue to `DIR` (see
 | `config_file` | Name of the yaml parameter file. Required |
 | `--sim-name` | Name of the simulation to process |
 | `--snap-nr` | Snapshot number to process |
+| `--reverse-match` | Reverse the matching of IDs. Use if the default runs out of memory when there are few bound particles. |
 
 `SOAP/compute_halo_properties.py`:
 
