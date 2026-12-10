@@ -108,6 +108,7 @@ def process_particle_type(
     fof_file,
     create_file,
     output_filename,
+    reverse_match=False,
 ):
     """
     Compute group membership for one particle type
@@ -139,34 +140,38 @@ def process_particle_type(
 
     if comm_rank == 0:
         print("  Matching SWIFT particle IDs to bound IDs")
-    ptr = psort.parallel_match(swift_ids, ids_bound)
+    if not reverse_match:
+        ptr = psort.parallel_match(swift_ids, ids_bound)
+    elif ptype == "PartType6":  # Neutrinos are never bound
+        ptr = -np.ones(len(ids_bound), dtype=psort.index_dtype)
+    else:
+        ptr = psort.parallel_match(ids_bound, swift_ids)
+    matched = ptr >= 0
+
+    def assign(values, fill, op):
+        # Map values of the bound particles onto the SWIFT particles
+        result = np.full(len(swift_ids), fill, dtype=values.dtype)
+        if reverse_match:  # Each particle is bound to at most one halo
+            psort.reduce_elements(result, np.asarray(values[matched]), ptr[matched], op)
+        else:
+            result[matched] = psort.fetch_elements(values, ptr[matched])
+        return result
 
     if comm_rank == 0:
         print("  Assigning bound group membership to SWIFT particles")
-    matched = ptr >= 0
-    swift_grnr_bound = np.ndarray(len(swift_ids), dtype=grnr_bound.dtype)
-    swift_grnr_bound[matched] = psort.fetch_elements(grnr_bound, ptr[matched])
-    swift_grnr_bound[matched == False] = -1
+    swift_grnr_bound = assign(grnr_bound, -1, np.maximum)
 
     if rank_bound is not None:
         if comm_rank == 0:
             print("  Assigning rank by binding energy to SWIFT particles")
-        swift_rank_bound = np.ndarray(len(swift_ids), dtype=rank_bound.dtype)
-        swift_rank_bound[matched] = psort.fetch_elements(rank_bound, ptr[matched])
-        swift_rank_bound[matched == False] = -1
+        swift_rank_bound = assign(rank_bound, -1, np.maximum)
 
     if potential_energies is not None:
         if comm_rank == 0:
             print("  Assigning potential energy to SWIFT particles")
         if potential_energies.shape[0] > 0:
             assert np.max(potential_energies) <= 0
-        swift_potential_energies = np.ndarray(
-            len(swift_ids), dtype=potential_energies.dtype
-        )
-        swift_potential_energies[matched] = psort.fetch_elements(
-            potential_energies, ptr[matched]
-        )
-        swift_potential_energies[matched == False] = 0
+        swift_potential_energies = assign(potential_energies, 0, np.minimum)
 
     del ptr
     del matched
@@ -220,6 +225,7 @@ def compute_membership(args):
     read_potential_energies = args["HaloFinder"].get("read_potential_energies", False)
     index_by_track_id = args["HaloFinder"].get("index_by_track_id", False)
     output_filename = args["GroupMembership"]["filename"]
+    reverse_match = args["Parameters"].get("reverse_match", False)
 
     if comm_rank == 0:
         print(f"Input snapshot is {swift_filename}")
@@ -386,6 +392,7 @@ def compute_membership(args):
             fof_file,
             create_file,
             output_filename,
+            reverse_match,
         )
         create_file = False
     comm.barrier()
@@ -424,6 +431,17 @@ if __name__ == "__main__":
         "--sim-name", type=str, help="Name of the simulation to process"
     )
     parser.add_argument("--snap-nr", type=int, help="Snapshot number to process")
+    parser.add_argument(
+        "--reverse-match",
+        action="store_true",
+        help=(
+            "Match bound particle IDs to snapshot IDs instead of the other way "
+            "round. The default can run out of memory when there are few bound "
+            "particles (e.g. early snapshots), since the snapshot IDs are then "
+            "sent to only a few ranks. Reversing gives better load balance, "
+            "but is slower as it requires sorting all the snapshot IDs."
+        ),
+    )
     args = parser.parse_args()
     args = combine_args.combine_arguments(args, args.config_file)
     compute_membership(args)
