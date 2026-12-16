@@ -104,6 +104,12 @@ class CategoryFilter:
                 raise NotImplementedError(msg)
         return do_calculation
 
+    # O(1) lookup from property output name to lossy compression filter
+    _compression_filter_map = {
+        prop.name: prop.lossy_compression_filter
+        for prop in PropertyTable.full_property_list.values()
+    }
+
     def get_compression_metadata(self, property_output_name: str) -> Dict:
         """
         Get the dictionary with compression metadata for a particular property.
@@ -124,16 +130,16 @@ class CategoryFilter:
            the lossy compression is done by a post-processing script.
         """
         # Output names can have / in them (for halo finder properties), so
-        # we need to loop over that case
+        # we check suffixes from shortest to longest in O(1) per level.
         split_name = property_output_name.split("/")
+        cmap = self._compression_filter_map
         for i in range(len(split_name)):
             output_name = "/".join(split_name[-1 - i :])
-            for _, prop in PropertyTable.full_property_list.items():
-                if prop.name == output_name:
-                    return {
-                        "Lossy compression filter": prop.lossy_compression_filter,
-                        "Is Compressed": False,
-                    }
+            if output_name in cmap:
+                return {
+                    "Lossy compression filter": cmap[output_name],
+                    "Is Compressed": False,
+                }
         raise RuntimeError(f"Compression filter not found for {split_name}")
 
     def set_property_filters(self, property_filters: Dict) -> None:

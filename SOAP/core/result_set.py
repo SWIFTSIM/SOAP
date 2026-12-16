@@ -83,6 +83,10 @@ class ResultSet:
         self.nr_halos = 0
         self.initial_size = initial_size
         self.result_arrays = {}
+        # Parallel caches of underlying raw numpy views and column specs to avoid
+        # per-halo unyt.Unit.__ne__ and unyt_array.__setitem__ overhead.
+        self._raw_arrays = {}
+        self._col_meta = {}
 
     def __len__(self):
         return self.nr_halos
@@ -91,10 +95,14 @@ class ResultSet:
         """
         Append results for a halo
 
-        results - dict of the form results[name] = (description, data)
+        results - dict of the form results[name] = (data, description, physical, a_exponent)
         where name is the name of the quantity, description is a description
         of the quantity, and data is a unyt_array with the value.
         """
+        idx = self.nr_halos
+        result_arrays = self.result_arrays
+        raw_arrays = self._raw_arrays
+        col_meta = self._col_meta
 
         # Loop over quantities to store
         for (
@@ -102,63 +110,66 @@ class ResultSet:
             (result_data, result_description, result_physical, result_a_exponent),
         ) in results.items():
 
-            # Create a new array to store this property if necessary
-            if result_name not in self.result_arrays:
-                shape = (self.initial_size,) + result_data.shape
-                # need to ensure we don't pass a unyt_quantity to empty_like
-                # because unyt_quantities must be scalars only
-                arr = np.empty_like(
-                    unyt.unyt_array(result_data, registry=result_data.units.registry),
-                    shape=shape,
+            meta = col_meta.get(result_name)
+            if meta is None:
+                item_shape = result_data.shape
+                dtype = result_data.dtype
+                units = result_data.units
+                shape = (self.initial_size,) + item_shape
+                raw = np.empty(shape, dtype=dtype)
+                arr = unyt.unyt_array(
+                    raw, units=units, registry=units.registry, bypass_validation=True
                 )
-                self.result_arrays[result_name] = [
+                result_arrays[result_name] = [
                     arr,
                     result_description,
                     result_physical,
                     result_a_exponent,
                 ]
-
-            # Find the array to store this result
-            result_array, result_description, result_physical, result_a_exponent = (
-                self.result_arrays[result_name]
-            )
-
-            # Consistency check: data type, units and shape should match the existing array
-            if result_data.units != result_array.units:
-                raise Exception(
-                    f"Result units are inconsistent for quantity {result_name}"
-                )
-            if result_data.dtype != result_array.dtype:
-                raise Exception(
-                    f"Result dtypes are inconsistent for quantity {result_name}"
-                )
-            if result_data.shape != result_array.shape[1:]:
-                raise Exception(
-                    f"Result shapes are inconsistent for quantity {result_name}"
-                )
+                raw_arrays[result_name] = raw
+                meta = (units, dtype, item_shape)
+                col_meta[result_name] = meta
+            else:
+                expected_units, expected_dtype, expected_shape = meta
+                # Fast pointer identity check before invoking unyt.Unit.__ne__
+                if (
+                    result_data.units is not expected_units
+                    and result_data.units != expected_units
+                ):
+                    raise Exception(
+                        f"Result units are inconsistent for quantity {result_name}"
+                    )
+                if result_data.dtype != expected_dtype:
+                    raise Exception(
+                        f"Result dtypes are inconsistent for quantity {result_name}"
+                    )
+                if result_data.shape != expected_shape:
+                    raise Exception(
+                        f"Result shapes are inconsistent for quantity {result_name}"
+                    )
+                raw = raw_arrays[result_name]
 
             # Ensure the array is large enough
-            if self.nr_halos >= result_array.shape[0]:
-                new_shape = list(result_array.shape)
-                new_shape[0] *= 2
-                new_result_array = np.empty_like(
-                    unyt.unyt_array(result_array, registry=result_data.units.registry),
-                    shape=new_shape,
+            if idx >= raw.shape[0]:
+                expected_units, expected_dtype, expected_shape = meta
+                new_shape = (raw.shape[0] * 2,) + expected_shape
+                new_raw = np.empty(new_shape, dtype=expected_dtype)
+                new_raw[: raw.shape[0]] = raw
+                new_arr = unyt.unyt_array(
+                    new_raw,
+                    units=expected_units,
+                    registry=expected_units.registry,
+                    bypass_validation=True,
                 )
-                new_result_array[0 : result_array.shape[0], ...] = result_array[...]
-                result_array = new_result_array
-                self.result_arrays[result_name] = [
-                    result_array,
-                    result_description,
-                    result_physical,
-                    result_a_exponent,
-                ]
+                raw_arrays[result_name] = new_raw
+                result_arrays[result_name][0] = new_arr
+                raw = new_raw
 
-            # Store this property for this halo to the output array
-            result_array[self.nr_halos, ...] = result_data
+            # Write directly to the underlying numpy buffer (units/dtype already validated)
+            raw[idx] = result_data.value
 
         # Increment number of halos stored
-        self.nr_halos += 1
+        self.nr_halos = idx + 1
 
     def trim(self):
         """
@@ -168,6 +179,8 @@ class ResultSet:
             self.result_arrays[name][0] = self.result_arrays[name][0][
                 : self.nr_halos, ...
             ]
+            if name in self._raw_arrays:
+                self._raw_arrays[name] = self.result_arrays[name][0].ndview
 
     def parallel_sort(self, key, comm):
         """
