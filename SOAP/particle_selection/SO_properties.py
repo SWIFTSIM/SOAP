@@ -3558,37 +3558,19 @@ class SOProperties(HaloProperty):
         Input particle data arrays are unyt_arrays.
         """
 
+        # Reuse pre-resolved units, keys, descriptions, and read-only zero templates
         registry = input_halo["cofp"].units.registry
-
-        SO = {}
-        timings = {}
-
-        # declare all the variables we will compute
-        # we set them to 0 in case a particular variable cannot be computed
-        # all variables are defined with physical units and an appropriate dtype
-        # we need to use the custom unit registry so that everything can be converted
-        # back to snapshot units in the end
-        for name, prop in self.property_list.items():
-            outputname = prop.name
-            # Skip if this property is disabled in the parameter file
-            filter_name = self.property_filters[outputname]
-            if not filter_name:
-                continue
-            # Skip non-DMO properties when in DMO run mode
-            if self.category_filter.dmo and not prop.dmo_property:
-                continue
-            shape = prop.shape
-            dtype = prop.dtype
-            unit = unyt.Unit(prop.unit, registry=registry)
-            physical = prop.output_physical
-            a_exponent = prop.a_scale_exponent
-            if shape > 1:
-                val = [0] * shape
-            else:
-                val = 0
-            if not physical:
-                unit = unit * unyt.Unit("a", registry=registry) ** a_exponent
-            SO[name] = unyt.unyt_array(val, dtype=dtype, units=unit, registry=registry)
+        active_specs = self._get_active_property_specs(
+            registry,
+            description_kwargs={
+                "label": self.label,
+                "core_excision": self.core_excision_string,
+            },
+        )
+        record_timings = self.record_timings
+        timings = {} if record_timings else None
+        # Only computed properties are stored here; skipped ones fall back to zero_arr
+        computed = {}
 
         # Get do_calculation to determine whether to skip halo
         do_calculation = self.category_filter.get_do_calculation(halo_result)
@@ -3598,9 +3580,7 @@ class SOProperties(HaloProperty):
         if input_halo["is_central"] and do_calculation[self.halo_filter]:
 
             # Quantities which are the same for every SO variation of this halo
-            # are computed once and reused by the other variations. The particle
-            # types are part of the cache key because they determine the order
-            # in which the particle arrays are concatenated.
+            # are computed once and reused by the other variations.
             shared = self.get_shared_particle_data(
                 input_halo, data, shared_particle_data
             )
@@ -3617,8 +3597,6 @@ class SOProperties(HaloProperty):
                 self.boxsize,
             )
 
-            # we need to make sure the physical radius uses the correct unit
-            # registry, since we use it to set the SO radius in some cases
             physical_radius = unyt.unyt_quantity(
                 self.physical_radius_mpc, units=unyt.Mpc, registry=registry
             )
@@ -3632,93 +3610,87 @@ class SOProperties(HaloProperty):
                 )
 
             if SO_exists:
-                for name, prop in self.property_list.items():
-                    outputname = prop.name
-                    # Skip if this property is disabled in the parameter file
-                    filter_name = self.property_filters[outputname]
-                    if not filter_name:
-                        continue
-                    # Skip non-DMO properties when in DMO run mode
-                    if self.category_filter.dmo and not prop.dmo_property:
-                        continue
-                    dtype = prop.dtype
-                    unit = unyt.Unit(prop.unit, registry=registry)
-                    physical = prop.output_physical
-                    a_exponent = prop.a_scale_exponent
-                    if not physical:
-                        unit = unit * unyt.Unit("a", registry=registry) ** a_exponent
+                # Compute all active properties whose category filter is satisfied
+                halo_index = input_halo["index"]
+                convert = self._convert_property_value
+                for (
+                    name,
+                    outputname,
+                    full_key,
+                    filter_name,
+                    expected_shape,
+                    dtype,
+                    unit,
+                    is_dimensionless,
+                    zero_arr,
+                    description,
+                    physical,
+                    a_exponent,
+                    time_key,
+                ) in active_specs:
                     if do_calculation[filter_name]:
-                        t0_calc = time.time()
+                        if record_timings:
+                            t0_calc = time.time()
                         try:
                             val = getattr(part_props, name)
                         except Exception as e:
                             e.add_note(
-                                f"Error calculating {prop.name} for subhalo "
-                                f"{input_halo['index']}"
+                                f"Error calculating {outputname} for subhalo "
+                                f"{halo_index}"
                             )
                             raise
                         if val is not None:
-                            assert (
-                                SO[name].shape == val.shape
-                            ), f"Attempting to store {name} with wrong dimensions"
-                            if unit == unyt.Unit("dimensionless"):
-                                if hasattr(val, "units"):
-                                    assert (
-                                        val.units == unyt.dimensionless
-                                    ), f"{name} is not dimensionless"
-                                SO[name] = unyt.unyt_array(
-                                    val.astype(dtype),
-                                    dtype=dtype,
-                                    units=unit,
-                                    registry=registry,
-                                )
-                            else:
-                                err = f'Overflow for halo {input_halo["index"]} when '
-                                err += f"calculating {name} in SO_properties"
-                                assert np.max(np.abs(val.to(unit).value)) < float(
-                                    "inf"
-                                ), err
-                                SO[name] += val
-                            timings[name] = time.time() - t0_calc
+                            computed[name] = convert(
+                                val,
+                                name,
+                                expected_shape,
+                                dtype,
+                                unit,
+                                is_dimensionless,
+                                registry,
+                                halo_index,
+                                "SO_properties",
+                            )
+                            if record_timings:
+                                timings[name] = time.time() - t0_calc
 
-        # Return value should be a dict containing unyt_arrays and descriptions.
-        # The dict keys will be used as HDF5 dataset names in the output.
-        for name, prop in self.property_list.items():
-            outputname = prop.name
-            # Skip if this property is disabled in the parameter file
-            if not self.property_filters[outputname]:
-                continue
-            # Skip non-DMO properties when in DMO run mode
-            if self.category_filter.dmo and not prop.dmo_property:
-                continue
-            halo_result.update(
-                {
-                    f"{self.group_name}/{outputname}": (
-                        SO[name],
-                        prop.description.format(
-                            label=self.label, core_excision=self.core_excision_string
-                        ),
-                        prop.output_physical,
-                        prop.a_scale_exponent,
-                    )
-                }
+        # Populate halo_result directly using pre-resolved keys, descriptions, and zero templates
+        dimless_unit = (
+            unyt.Unit("dimensionless", registry=registry) if record_timings else None
+        )
+        for (
+            name,
+            outputname,
+            full_key,
+            filter_name,
+            expected_shape,
+            dtype,
+            unit,
+            is_dimensionless,
+            zero_arr,
+            description,
+            physical,
+            a_exponent,
+            time_key,
+        ) in active_specs:
+            halo_result[full_key] = (
+                computed.get(name, zero_arr),
+                description,
+                physical,
+                a_exponent,
             )
-            if self.record_timings:
+            if record_timings:
                 arr = unyt.unyt_array(
-                    timings.get(name, 0),
-                    dtype=np.float32,
-                    units=unyt.dimensionless,
+                    np.asarray(timings.get(name, 0.0), dtype=np.float32),
+                    units=dimless_unit,
                     registry=registry,
+                    bypass_validation=True,
                 )
-                halo_result.update(
-                    {
-                        f"{self.group_name}/{outputname}_time": (
-                            arr,
-                            "Time taken in seconds",
-                            True,
-                            None,
-                        )
-                    }
+                halo_result[time_key] = (
+                    arr,
+                    "Time taken in seconds",
+                    True,
+                    None,
                 )
 
         return

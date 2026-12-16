@@ -4162,45 +4162,19 @@ class ApertureProperties(HaloProperty):
         The halo_result dictionary is updated with the properties computed by this function.
         """
 
-        aperture_sphere = {}
-        timings = {}
-
-        # declare all the variables we will compute
-        # we set them to 0 in case a particular variable cannot be computed
-        # all variables are defined with physical units and an appropriate dtype
-        # we need to use the custom unit registry so that everything can be converted
-        # back to snapshot units in the end
+        # Reuse pre-resolved units, keys, descriptions, and read-only zero templates
         registry = input_halo["cofp"].units.registry
-        for name, prop in self.property_list.items():
-            outputname = prop.name
-            # Skip if this property is disabled in the parameter file
-            filter_name = self.property_filters[outputname]
-            if not filter_name:
-                continue
-            # Skip non-DMO properties when in DMO run mode
-            if self.category_filter.dmo and not prop.dmo_property:
-                continue
-            shape = prop.shape
-            dtype = prop.dtype
-            unit = unyt.Unit(prop.unit, registry=registry)
-            physical = prop.output_physical
-            a_exponent = prop.a_scale_exponent
-            if shape > 1:
-                val = [0] * shape
-            else:
-                val = 0
-            if not physical:
-                unit = unit * unyt.Unit("a", registry=registry) ** a_exponent
-            aperture_sphere[name] = unyt.unyt_array(
-                val, dtype=dtype, units=unit, registry=registry
-            )
+        active_specs = self._get_active_property_specs(registry)
+        record_timings = self.record_timings
+        timings = {} if record_timings else None
+        # Only computed/copied properties are stored here; skipped ones use zero_arr
+        computed = {}
 
         do_calculation = self.category_filter.get_do_calculation(halo_result)
 
         skip_gt_enclose_radius = False
         # Determine if the previous aperture already enclosed all
         # the bound particles of the subhalo
-        # We don't do this if we are passed a property
         if self.aperture_physical_radius_kpc is not None:
             i_radius = self.all_radii_kpc.index(self.aperture_physical_radius_kpc)
         else:
@@ -4209,14 +4183,10 @@ class ApertureProperties(HaloProperty):
             r_enclose = halo_result["BoundSubhalo/EncloseRadius"][0]
             r_previous_kpc = self.all_radii_kpc[i_radius - 1]
             if r_previous_kpc * unyt.kpc > r_enclose:
-                # Skip if inclusive, don't copy over any values. Note this is
-                # never hit if skip_gt_enclose_radius=False in the parameter
-                # file, since in that case all_radii_kpc is not passed
                 if self.inclusive:
                     skip_gt_enclose_radius = True
                 else:
                     skip_gt_enclose_radius = True
-                    # Skip if this halo has a filter
                     if do_calculation[self.halo_filter]:
                         if r_previous_kpc < 1:
                             prev_group_name = (
@@ -4224,20 +4194,16 @@ class ApertureProperties(HaloProperty):
                             )
                         else:
                             prev_group_name = f"ExclusiveSphere/{r_previous_kpc:.0f}kpc"
-                        for name, prop in self.property_list.items():
-                            outputname = prop.name
-                            # Skip if this property is disabled in the parameter file
-                            if not self.property_filters[outputname]:
+                        # Copy values from the smaller aperture unless strict_halo_copy
+                        # marks the property as directly dependent on aperture size
+                        strict_copy = self.strict_halo_copy
+                        prop_names = self.property_names
+                        for spec in active_specs:
+                            name = spec[0]
+                            if strict_copy and prop_names[name]:
                                 continue
-                            # Skip non-DMO properties when in DMO run mode
-                            if self.category_filter.dmo and not prop.dmo_property:
-                                continue
-                            # Skip if this property has a direct dependence on aperture
-                            # size (and so would have a different value)
-                            if self.strict_halo_copy and self.property_names[name]:
-                                continue
-                            aperture_sphere[name] = halo_result[
-                                f"{prev_group_name}/{outputname}"
+                            computed[name] = halo_result[
+                                f"{prev_group_name}/{spec[1]}"
                             ][0]
 
         # Determine whether to skip this halo (because of the filter or because we
@@ -4255,12 +4221,13 @@ class ApertureProperties(HaloProperty):
                     * halo_result[self.aperture_property[0]][0]
                 )
 
+            # Ensure we have read particles out to at least the aperture radius
             if search_radius < aperture_radius:
                 raise SearchRadiusTooSmallError(
                     "Search radius is smaller than aperture"
                 )
 
-            # Concatenated arrayss are computed once for inclusive/exclusive apertures
+            # Quantities shared across apertures of the same exclusivity are cached per halo
             shared = self.get_shared_particle_data(
                 input_halo, data, shared_particle_data
             )
@@ -4275,94 +4242,86 @@ class ApertureProperties(HaloProperty):
                 self.cosmology,
             )
 
-            for name, prop in self.property_list.items():
-                outputname = prop.name
-                # Skip if this property is disabled in the parameter file
-                filter_name = self.property_filters[outputname]
-                if not filter_name:
-                    continue
-                # Skip non-DMO properties when in DMO run mode
-                if self.category_filter.dmo and not prop.dmo_property:
-                    continue
-                shape = prop.shape
-                dtype = prop.dtype
-                unit = unyt.Unit(prop.unit, registry=registry)
-                physical = prop.output_physical
-                a_exponent = prop.a_scale_exponent
-                if not physical:
-                    unit = unit * unyt.Unit("a", registry=registry) ** a_exponent
+            halo_index = input_halo["index"]
+            convert = self._convert_property_value
+            for (
+                name,
+                outputname,
+                full_key,
+                filter_name,
+                expected_shape,
+                dtype,
+                unit,
+                is_dimensionless,
+                zero_arr,
+                description,
+                physical,
+                a_exponent,
+                time_key,
+            ) in active_specs:
                 if do_calculation[filter_name]:
-                    t0_calc = time.time()
+                    if record_timings:
+                        t0_calc = time.time()
                     try:
                         val = getattr(part_props, name)
                     except Exception as e:
                         e.add_note(
-                            f"Error calculating {prop.name} for subhalo "
-                            f"{input_halo['index']}"
+                            f"Error calculating {outputname} for subhalo "
+                            f"{halo_index}"
                         )
                         raise
                     if val is not None:
-                        assert (
-                            aperture_sphere[name].shape == val.shape
-                        ), f"Attempting to store {name} with wrong dimensions"
-                        if unit == unyt.Unit("dimensionless"):
-                            if hasattr(val, "units"):
-                                assert (
-                                    val.units == unyt.dimensionless
-                                ), f"{name} is not dimensionless"
-                            aperture_sphere[name] = unyt.unyt_array(
-                                val.astype(dtype),
-                                dtype=dtype,
-                                units=unit,
-                                registry=registry,
-                            )
-                        else:
-                            err = f'Overflow for halo {input_halo["index"]} when '
-                            err += f"calculating {name} in aperture_properties"
-                            assert np.max(np.abs(val.to(unit).value)) < float(
-                                "inf"
-                            ), err
-                            aperture_sphere[name] += val
-                        timings[name] = time.time() - t0_calc
-
-        # add the new properties to the halo_result dictionary
-        for name, prop in self.property_list.items():
-            outputname = prop.name
-            # Skip if this property is disabled in the parameter file
-            if not self.property_filters[outputname]:
-                continue
-            # Skip non-DMO properties when in DMO run mode
-            if self.category_filter.dmo and not prop.dmo_property:
-                continue
-            description = prop.description
-            physical = prop.output_physical
-            a_exponent = prop.a_scale_exponent
-            halo_result.update(
-                {
-                    f"{self.group_name}/{outputname}": (
-                        aperture_sphere[name],
-                        description,
-                        physical,
-                        a_exponent,
-                    )
-                }
-            )
-            if self.record_timings:
-                arr = unyt.unyt_array(
-                    timings.get(name, 0),
-                    dtype=np.float32,
-                    units=unyt.dimensionless,
-                    registry=registry,
-                )
-                halo_result.update(
-                    {
-                        f"{self.group_name}/{outputname}_time": (
-                            arr,
-                            "Time taken in seconds",
-                            True,
-                            None,
+                        computed[name] = convert(
+                            val,
+                            name,
+                            expected_shape,
+                            dtype,
+                            unit,
+                            is_dimensionless,
+                            registry,
+                            halo_index,
+                            "aperture_properties",
                         )
-                    }
+                        if record_timings:
+                            timings[name] = time.time() - t0_calc
+
+        # Add the new properties to the halo_result dictionary
+        dimless_unit = (
+            unyt.Unit("dimensionless", registry=registry) if record_timings else None
+        )
+        for (
+            name,
+            outputname,
+            full_key,
+            filter_name,
+            expected_shape,
+            dtype,
+            unit,
+            is_dimensionless,
+            zero_arr,
+            description,
+            physical,
+            a_exponent,
+            time_key,
+        ) in active_specs:
+            halo_result[full_key] = (
+                computed.get(name, zero_arr),
+                description,
+                physical,
+                a_exponent,
+            )
+            if record_timings:
+                arr = unyt.unyt_array(
+                    np.asarray(timings.get(name, 0.0), dtype=np.float32),
+                    units=dimless_unit,
+                    registry=registry,
+                    bypass_validation=True,
+                )
+                halo_result[time_key] = (
+                    arr,
+                    "Time taken in seconds",
+                    True,
+                    None,
                 )
 
         return

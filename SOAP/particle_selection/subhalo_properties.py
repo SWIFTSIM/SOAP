@@ -2635,103 +2635,76 @@ class SubhaloProperties(HaloProperty):
                 f'Found more particles than expected for halo {input_halo["index"]}'
             )
 
-        subhalo = {}
-        timings = {}
-        # declare all the variables we will compute
-        # we set them to 0 in case a particular variable cannot be computed
-        # all variables are defined with physical units and an appropriate dtype
-        # we need to use the custom unit registry so that everything can be converted
-        # back to snapshot units in the end
+        # Reuse pre-resolved units, keys, descriptions, and read-only zero templates
         registry = part_props.mass.units.registry
-        for name, prop in self.property_list.items():
-            outputname = prop.name
-            # Skip if this property is disabled in the parameter file
-            filter_name = self.property_filters[outputname]
-            if not filter_name:
-                continue
-            # Skip non-DMO properties when in DMO run mode
-            if self.category_filter.dmo and not prop.dmo_property:
-                continue
-            shape = prop.shape
-            dtype = prop.dtype
-            unit = unyt.Unit(prop.unit, registry=registry)
-            physical = prop.output_physical
-            a_exponent = prop.a_scale_exponent
-            if shape > 1:
-                val = [0] * shape
-            else:
-                val = 0
-            if not physical:
-                unit = unit * unyt.Unit("a", registry=registry) ** a_exponent
-            subhalo[name] = unyt.unyt_array(
-                val, dtype=dtype, units=unit, registry=registry
-            )
+        active_specs = self._get_active_property_specs(registry)
+        record_timings = self.record_timings
+        timings = {} if record_timings else None
+        halo_index = input_halo["index"]
+        convert = self._convert_property_value
+        dimless_unit = (
+            unyt.Unit("dimensionless", registry=registry) if record_timings else None
+        )
+
+        # Compute each active property (falling back to zero_arr when filtered out)
+        # and store it directly in halo_result
+        for (
+            name,
+            outputname,
+            full_key,
+            filter_name,
+            expected_shape,
+            dtype,
+            unit,
+            is_dimensionless,
+            zero_arr,
+            description,
+            physical,
+            a_exponent,
+            time_key,
+        ) in active_specs:
+            res_arr = zero_arr
             if do_calculation[filter_name]:
-                t0_calc = time.time()
+                if record_timings:
+                    t0_calc = time.time()
                 try:
                     val = getattr(part_props, name)
                 except Exception as e:
                     e.add_note(
-                        f"Error calculating {prop.name} for subhalo "
-                        f"{input_halo['index']}"
+                        f"Error calculating {outputname} for subhalo " f"{halo_index}"
                     )
                     raise
                 if val is not None:
-                    assert (
-                        subhalo[name].shape == val.shape
-                    ), f"Attempting to store {name} with wrong dimensions"
-                    if unit == unyt.Unit("dimensionless"):
-                        if hasattr(val, "units"):
-                            assert (
-                                val.units == unyt.dimensionless
-                            ), f"{name} is not dimensionless"
-                        subhalo[name] = unyt.unyt_array(
-                            val.astype(dtype),
-                            dtype=dtype,
-                            units=unit,
-                            registry=registry,
-                        )
-                    else:
-                        err = f'Overflow for halo {input_halo["index"]} when '
-                        err += f"calculating {name} in subhalo_properties"
-                        assert np.max(np.abs(val.to(unit).value)) < float("inf"), err
-                        subhalo[name] += val
-                    timings[name] = time.time() - t0_calc
-
-        # Add these properties to the output
-        for name, prop in self.property_list.items():
-            outputname = prop.name
-            # Skip if this property is disabled in the parameter file
-            if not self.property_filters[outputname]:
-                continue
-            # Skip non-DMO properties when in DMO run mode
-            if self.category_filter.dmo and not prop.dmo_property:
-                continue
-            # Add data array and metadata to halo_result
-            halo_result.update(
-                {
-                    f"{self.group_name}/{outputname}": (
-                        subhalo[name],
-                        prop.description,
-                        prop.output_physical,
-                        prop.a_scale_exponent,
+                    res_arr = convert(
+                        val,
+                        name,
+                        expected_shape,
+                        dtype,
+                        unit,
+                        is_dimensionless,
+                        registry,
+                        halo_index,
+                        "subhalo_properties",
                     )
-                }
+                    if record_timings:
+                        timings[name] = time.time() - t0_calc
+
+            halo_result[full_key] = (
+                res_arr,
+                description,
+                physical,
+                a_exponent,
             )
-            if self.record_timings:
+            if record_timings:
                 arr = unyt.unyt_array(
-                    timings.get(name, 0),
-                    dtype=np.float32,
-                    units=unyt.dimensionless,
+                    np.asarray(timings.get(name, 0.0), dtype=np.float32),
+                    units=dimless_unit,
                     registry=registry,
+                    bypass_validation=True,
                 )
-                halo_result.update(
-                    {
-                        f"{self.group_name}/{outputname}_time": (
-                            arr,
-                            "Time taken in seconds",
-                            True,
-                            None,
-                        )
-                    }
+                halo_result[time_key] = (
+                    arr,
+                    "Time taken in seconds",
+                    True,
+                    None,
                 )
