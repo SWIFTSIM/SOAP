@@ -21,12 +21,12 @@ calculated for central halos. SO properties are also only calculated if
 an SO radius could be determined.
 """
 
+import math
 import time
 from typing import Tuple, Dict, List
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.optimize import brentq
 import unyt
 
 from .halo_properties import HaloProperty, SearchRadiusTooSmallError
@@ -139,18 +139,25 @@ def find_SO_radius_and_mass(
     the current search radius is larger than 20 Mpc.
     """
 
-    # Compute a mask that marks particles above the threshold. We do this
-    # exactly once.
-    above_mask = density > reference_density
+    # Strip unyt once so threshold scanning and cubic root-finding run on raw arrays/floats.
+    r_units = ordered_radius.units
+    m_units = cumulative_mass.units
+    rho_units = density.units
+    r_raw = ordered_radius.ndview
+    rho_raw = density.ndview
+    m_raw = cumulative_mass.ndview
+    ref_rho_val = float(
+        reference_density.value
+        if reference_density.units is rho_units
+        else reference_density.to_value(rho_units)
+    )
+
+    above_mask = rho_raw > ref_rho_val
     if above_mask[0]:
-        # Get the complementary mask of particles below the threshold.
-        # By using the complementary, we avoid any ambiguity about '>' vs '<='
-        below_mask = ~above_mask
-        # Find smallest radius where the density is below the threshold
-        i = np.argmax(below_mask)
+        # Since above_mask[0] is True, argmin finds the first False index (0 iff all True).
+        i = int(np.argmin(above_mask))
         if i == 0:
-            # There are no particles below the threshold
-            # We need to increase the search radius
+            # All particles are above the threshold: need a larger search radius
             if ordered_radius[-1] > 20.0 * unyt.Mpc:
                 raise RuntimeError(
                     "Cannot find SO radius, but search radius is already larger than 20 Mpc!"
@@ -159,38 +166,29 @@ def find_SO_radius_and_mass(
                 "SO radius multiple estimate was too small!"
             )
     else:
-        # all non-zero radius particles are below the threshold
-        # we linearly interpolate the mass from 0 to the particle radius
-        # and determine the radius at which this interpolation matches the
-        # target density
-        # This is simply the solution of
-        #    4*pi/3*r^3*rho = M[0]/r[0]*r
-        # Note that if masses are allowed to be negative, the first cumulative
-        # mass value could be negative. We make sure to avoid this problem
-        ipos = 0
-        while ipos < len(cumulative_mass) and cumulative_mass[ipos] < 0.0:
-            ipos += 1
-        if ipos == len(cumulative_mass):
+        # Innermost particle is already below the threshold: interpolate linearly from
+        # (0, 0) to the first non-negative cumulative mass particle.
+        ipos = int(np.argmax(m_raw >= 0.0))
+        if m_raw[ipos] < 0.0:
             raise RuntimeError("Should never happen!")
-        SO_r = np.sqrt(
-            0.75
-            * cumulative_mass[ipos]
-            / (np.pi * ordered_radius[ipos] * reference_density)
+        r0 = float(r_raw[ipos])
+        m0 = float(m_raw[ipos])
+        so_r_val = math.sqrt(0.75 * m0 / (math.pi * r0 * ref_rho_val))
+        so_m_val = m0 * (so_r_val / r0)
+        so_v_val = (4.0 / 3.0) * math.pi * so_r_val**3
+        return (
+            unyt.unyt_quantity(so_r_val, units=r_units, registry=r_units.registry),
+            unyt.unyt_quantity(so_m_val, units=m_units, registry=m_units.registry),
+            unyt.unyt_quantity(so_v_val, units=r_units**3, registry=r_units.registry),
         )
-        SO_mass = cumulative_mass[ipos] * SO_r / ordered_radius[ipos]
-        return SO_r, SO_mass, 4.0 * np.pi / 3.0 * SO_r**3
 
-    # We now have the intersecting interval. Get the limits.
-    r1 = ordered_radius[i - 1]
-    r2 = ordered_radius[i]
-    M1 = cumulative_mass[i - 1]
-    M2 = cumulative_mass[i]
-    # deal with the pathological case where r1==r2
-    # we also need an interval where the density intersects
+    # Skip degenerate intervals (r1 == r2) or intervals that do not bracket the threshold
+    n_rho = len(rho_raw)
+    r1, r2 = float(r_raw[i - 1]), float(r_raw[i])
+    M1, M2 = float(m_raw[i - 1]), float(m_raw[i])
     while r1 == r2 or (above_mask[i - 1] == above_mask[i]):
         i += 1
-        # if we run out of 'i', we need to increase the search radius
-        if i >= len(density):
+        if i >= n_rho:
             if ordered_radius[-1] > 20.0 * unyt.Mpc:
                 raise RuntimeError(
                     "Cannot find SO radius, but search radius is already larger than 20 Mpc!"
@@ -198,26 +196,51 @@ def find_SO_radius_and_mass(
             raise SearchRadiusTooSmallError(
                 "SO radius multiple estimate was too small!"
             )
-        # take the next interval
-        r1 = r2
-        r2 = ordered_radius[i]
-        M1 = M2
-        M2 = cumulative_mass[i]
+        r1, r2 = r2, float(r_raw[i])
+        M1, M2 = M2, float(m_raw[i])
 
-    # compute the dimensionless quantities that enter the intersection equation
-    # remember, we are simply solving
-    #  4*pi/3*r^3*rho = M1 + (M2-M1)/(r2-r1)*(r-r1)
-    rho_dim = reference_density * r1**3 / M1
-    slope_dim = (M2 - M1) / (r2 - r1) * (r1 / M1)
-    SO_r = r1 * brentq(
-        cumulative_mass_intersection, 1.0, r2 / r1, args=(rho_dim, slope_dim)
+    # Solve the depressed cubic for u = r / r1 on [1, r2 / r1]:
+    #   (4/3 * pi * rho_ref * r1^3 / M1) * u^3 - s * u + (s - 1) = 0
+    # using safeguarded Newton-Raphson (falls back to bisection if a step leaves [lo, hi]).
+    u_hi = r2 / r1
+    a = (4.0 / 3.0) * math.pi * (ref_rho_val * r1**3 / M1)
+    s = ((M2 - M1) / (r2 - r1)) * (r1 / M1)
+    c = s - 1.0
+    f_lo = a - 1.0
+    f_hi = a * u_hi**3 - s * u_hi + c
+    if f_hi == 0.0:
+        u = u_hi
+    else:
+        lo, hi = 1.0, u_hi
+        # Start from a secant estimate across [lo, hi]
+        denom = f_hi - f_lo
+        u = lo + (hi - lo) * (-f_lo / denom) if denom > 0.0 else 0.5 * (lo + hi)
+        if not (lo < u < hi):
+            u = 0.5 * (lo + hi)
+        for _ in range(64):
+            u2 = u * u
+            f = a * u2 * u - s * u + c
+            if f < 0.0:
+                lo = u
+            elif f > 0.0:
+                hi = u
+            else:
+                break
+            if abs(f) <= 1e-15 or (hi - lo) <= 2e-15 * u:
+                break
+            df = 3.0 * a * u2 - s
+            u_new = u - f / df if df != 0.0 else 0.5 * (lo + hi)
+            u = u_new if (lo < u_new < hi) else 0.5 * (lo + hi)
+
+    # Convert dimensionless root u back to physical SO radius, volume, and mass
+    so_r_val = r1 * u
+    SO_r = unyt.unyt_quantity(so_r_val, units=r_units, registry=r_units.registry)
+    SO_volume = unyt.unyt_quantity(
+        (4.0 / 3.0) * math.pi * so_r_val**3,
+        units=r_units**3,
+        registry=r_units.registry,
     )
-
-    SO_volume = 4.0 / 3.0 * np.pi * SO_r**3
-    # compute the SO mass by requiring that the mean density in the SO is the
-    # target density
     SO_mass = SO_volume * reference_density
-
     return SO_r, SO_mass, SO_volume
 
 
@@ -368,63 +391,71 @@ class SOParticleData:
             self.SO_r = physical_radius
             self.SO_volume = 4.0 * np.pi / 3.0 * self.SO_r**3
             if nr_parts > 0:
-                # find the enclosed mass using interpolation
-                outside_radius = ordered_radius > self.SO_r
-                if not np.any(outside_radius):
-                    # all particles are within the radius, we cannot interpolate
+                # Find the first particle outside SO_r in O(log N) via binary search
+                r_units = ordered_radius.units
+                so_r_val = float(
+                    self.SO_r.value
+                    if self.SO_r.units is r_units
+                    else self.SO_r.to_value(r_units)
+                )
+                r_raw = ordered_radius.ndview
+                i = int(np.searchsorted(r_raw, so_r_val, side="right"))
+                if i >= nr_parts:
+                    # All particles lie within SO_r
                     self.SO_mass = cumulative_mass[-1]
+                elif i == 0:
+                    # All non-central particles lie outside SO_r
+                    self.SO_mass = cumulative_mass[0]
                 else:
-                    i = np.argmax(outside_radius)
-                    if i == 0:
-                        # we only have particles in the centre, so we cannot interpolate
-                        self.SO_mass = cumulative_mass[i]
-                    else:
-                        r1 = ordered_radius[i - 1]
-                        r2 = ordered_radius[i]
-                        M1 = cumulative_mass[i - 1]
-                        M2 = cumulative_mass[i]
-                        self.SO_mass = M1 + (self.SO_r - r1) / (r2 - r1) * (M2 - M1)
+                    # Linearly interpolate cumulative mass between bracketing particles
+                    r1, r2 = float(r_raw[i - 1]), float(r_raw[i])
+                    M1, M2 = (
+                        float(cumulative_mass.ndview[i - 1]),
+                        float(cumulative_mass.ndview[i]),
+                    )
+                    self.SO_mass = unyt.unyt_quantity(
+                        M1 + (so_r_val - r1) / (r2 - r1) * (M2 - M1),
+                        units=cumulative_mass.units,
+                        registry=cumulative_mass.units.registry,
+                    )
 
-        # check if we were successful. We only compute SO properties if we
-        # have both a radius and mass (the mass criterion covers the case where
-        # the radius is set to a physical size but we have no mass nonetheless)
+        # Only compute SO properties if both radius and mass are positive
         SO_exists = self.SO_r > 0 and self.SO_mass > 0
-
-        # figure out which particles in the list are bound to a halo that is not the
-        # central halo (also the same for every SO variation of this halo)
         self.is_bound_to_satellite = self.shared.is_bound_to_satellite
         self.is_bound_to_external = self.shared.is_bound_to_external
 
         if SO_exists:
-            # Estimate DMO mass fraction found at SO_r
-            # This is used when computing concentration_dmo
-            dm_r = self.radius[self.types == 1]
-            dm_m = self.mass[self.types == 1]
-            outside_radius = dm_r > self.SO_r
-            self.dm_missed_mass = 0 * self.mass.units
-            if np.any(outside_radius):
-                inside_radius = np.logical_not(outside_radius)
-                if np.any(inside_radius):
-                    r1 = np.max(dm_r[inside_radius])
-                    i = np.argmin(dm_r[outside_radius])
-                    r2 = dm_r[outside_radius][i]
-                    m2 = dm_m[outside_radius][i]
-                    self.dm_missed_mass = m2 * (self.SO_r - r1) / (r2 - r1)
+            # Record contiguous slices for each particle type in the concatenated shared arrays
+            pre_slices = {}
+            offset = 0
+            for ptype, nr_part in self.shared.nr_part_of_type:
+                pre_slices[int(ptype[-1])] = slice(offset, offset + nr_part)
+                offset += nr_part
+            self._pre_slices = pre_slices
 
-            # Removing particles outside SO radius
-            self.all_selection = self.radius < self.SO_r
-            self.gas_selection = self.radius[self.types == 0] < self.SO_r
-            self.dm_selection = self.radius[self.types == 1] < self.SO_r
-            self.star_selection = self.radius[self.types == 4] < self.SO_r
-            self.bh_selection = self.radius[self.types == 5] < self.SO_r
+            # Build per-species SO masks by slicing all_selection instead of re-comparing radii
+            r_units = self.radius.units
+            self._so_r_val = float(
+                self.SO_r.value
+                if self.SO_r.units is r_units
+                else self.SO_r.to_value(r_units)
+            )
+            self.all_selection = self.radius.ndview < self._so_r_val
+            empty_bool = np.empty(0, dtype=bool)
+            self.gas_selection = (
+                self.all_selection[pre_slices[0]] if 0 in pre_slices else empty_bool
+            )
+            self.dm_selection = (
+                self.all_selection[pre_slices[1]] if 1 in pre_slices else empty_bool
+            )
+            self.star_selection = (
+                self.all_selection[pre_slices[4]] if 4 in pre_slices else empty_bool
+            )
+            self.bh_selection = (
+                self.all_selection[pre_slices[5]] if 5 in pre_slices else empty_bool
+            )
 
-            # Save particles outside SO radius for inertia tensor calculations
-            self.surrounding_mass = self.mass[np.logical_not(self.all_selection)]
-            self.surrounding_position = self.position[
-                np.logical_not(self.all_selection)
-            ]
-            self.surrounding_types = self.types[np.logical_not(self.all_selection)]
-
+            # Restrict particle arrays to those inside SO_r (surrounding arrays are lazy)
             self.mass = self.mass[self.all_selection]
             self.radius = self.radius[self.all_selection]
             self.position = self.position[self.all_selection]
@@ -441,6 +472,42 @@ class SOParticleData:
                 self.nu_softening = self.nu_softening[self.nu_selection]
 
         return SO_exists
+
+    @lazy_property
+    def dm_missed_mass(self) -> unyt.unyt_quantity:
+        """
+        Estimate DMO mass fraction found at SO_r (used when computing concentration_dmo).
+        """
+        m_units = self.shared.mass.units
+        if 1 not in self._pre_slices:
+            return unyt.unyt_quantity(0.0, units=m_units, registry=m_units.registry)
+        dm_sl = self._pre_slices[1]
+        dm_r = self.shared.radius.ndview[dm_sl]
+        dm_m = self.shared.mass.ndview[dm_sl]
+        outside = dm_r > self._so_r_val
+        if np.any(outside) and not np.all(outside):
+            r1 = float(np.max(dm_r[~outside]))
+            dm_r_out = dm_r[outside]
+            i = int(np.argmin(dm_r_out))
+            val = (
+                float(dm_m[outside][i])
+                * (self._so_r_val - r1)
+                / (float(dm_r_out[i]) - r1)
+            )
+            return unyt.unyt_quantity(val, units=m_units, registry=m_units.registry)
+        return unyt.unyt_quantity(0.0, units=m_units, registry=m_units.registry)
+
+    @lazy_property
+    def surrounding_mass(self) -> unyt.unyt_array:
+        return self.shared.mass[~self.all_selection]
+
+    @lazy_property
+    def surrounding_position(self) -> unyt.unyt_array:
+        return self.shared.position[~self.all_selection]
+
+    @lazy_property
+    def surrounding_types(self) -> NDArray[np.int32]:
+        return self.shared.types[~self.all_selection]
 
     @property
     def r(self) -> unyt.unyt_quantity:
@@ -562,10 +629,11 @@ class SOParticleData:
         """
         if self.Mtotpart == 0:
             return None
-        mass = np.concatenate([self.mass, self.surrounding_mass], axis=0)
-        position = np.concatenate([self.position, self.surrounding_position], axis=0)
         return get_inertia_tensor_mass_weighted(
-            mass, position, self.SO_r, search_radius=self.search_radius
+            self.shared.mass,
+            self.shared.position,
+            self.SO_r,
+            search_radius=self.search_radius,
         )
 
     @lazy_property
@@ -577,10 +645,12 @@ class SOParticleData:
         """
         if self.Mtotpart == 0:
             return None
-        mass = np.concatenate([self.mass, self.surrounding_mass], axis=0)
-        position = np.concatenate([self.position, self.surrounding_position], axis=0)
         return get_inertia_tensor_mass_weighted(
-            mass, position, self.SO_r, search_radius=self.search_radius, reduced=True
+            self.shared.mass,
+            self.shared.position,
+            self.SO_r,
+            search_radius=self.search_radius,
+            reduced=True,
         )
 
     @lazy_property
@@ -735,12 +805,13 @@ class SOParticleData:
         """
         Helper function for calculating gas inertia tensors
         """
-        surrounding_mass = self.surrounding_mass[self.surrounding_types == 0]
-        surrounding_position = self.surrounding_position[self.surrounding_types == 0]
-        mass = np.concatenate([self.gas_masses, surrounding_mass], axis=0)
-        position = np.concatenate([self.gas_pos, surrounding_position], axis=0)
+        sl = self._pre_slices[0]
         return get_inertia_tensor_mass_weighted(
-            mass, position, self.SO_r, search_radius=self.search_radius, **kwargs
+            self.shared.mass[sl],
+            self.shared.position[sl],
+            self.SO_r,
+            search_radius=self.search_radius,
+            **kwargs,
         )
 
     @lazy_property
@@ -852,12 +923,13 @@ class SOParticleData:
         """
         Helper function for calculating dm inertia tensors
         """
-        surrounding_mass = self.surrounding_mass[self.surrounding_types == 1]
-        surrounding_position = self.surrounding_position[self.surrounding_types == 1]
-        mass = np.concatenate([self.dm_masses, surrounding_mass], axis=0)
-        position = np.concatenate([self.dm_pos, surrounding_position], axis=0)
+        sl = self._pre_slices[1]
         return get_inertia_tensor_mass_weighted(
-            mass, position, self.SO_r, search_radius=self.search_radius, **kwargs
+            self.shared.mass[sl],
+            self.shared.position[sl],
+            self.SO_r,
+            search_radius=self.search_radius,
+            **kwargs,
         )
 
     @lazy_property
@@ -1097,12 +1169,13 @@ class SOParticleData:
         """
         Helper function for calculating stellar inertia tensors
         """
-        surrounding_mass = self.surrounding_mass[self.surrounding_types == 4]
-        surrounding_position = self.surrounding_position[self.surrounding_types == 4]
-        mass = np.concatenate([self.star_masses, surrounding_mass], axis=0)
-        position = np.concatenate([self.star_pos, surrounding_position], axis=0)
+        sl = self._pre_slices[4]
         return get_inertia_tensor_mass_weighted(
-            mass, position, self.SO_r, search_radius=self.search_radius, **kwargs
+            self.shared.mass[sl],
+            self.shared.position[sl],
+            self.SO_r,
+            search_radius=self.search_radius,
+            **kwargs,
         )
 
     @lazy_property
@@ -2767,6 +2840,7 @@ class SOParticleData:
         fast_outflows=False,
         pseudo_evolve=True,
         hubble=False,
+        radii=None,
     ) -> unyt.unyt_array:
         """
         Calculate the flowrate through 3 spherical shells with radius 0.1R_SO, 0.3R_SO,
@@ -2777,83 +2851,233 @@ class SOParticleData:
         This function can raise a SearchRadiusTooSmallError since the spherical shell
         centered at R_SO extends beyond R_SO.
         """
-        # Calculate particle radii
-        radii = np.sqrt(np.sum(positions**2, axis=1))
+        # Strip unyt once so shell masking and flux accumulation run on raw NumPy arrays
+        pos_units, vel_units, mass_units = (
+            positions.units,
+            velocities.units,
+            masses.units,
+        )
+        pos_raw, vel_raw, mass_raw = positions.ndview, velocities.ndview, masses.ndview
+        if radii is None:
+            radii_raw = np.sqrt(np.sum(pos_raw * pos_raw, axis=1))
+        else:
+            radii_raw = (
+                radii.ndview if radii.units is pos_units else radii.to_value(pos_units)
+            )
 
-        # Specify radii to calculate flow rates for
-        R_fracs = [0.1, 0.3, 1]
+        # Convert scalar thresholds and cosmology factors into the particle velocity/position units once
+        so_r_val = float(
+            self.SO_r.value
+            if self.SO_r.units is pos_units
+            else self.SO_r.to_value(pos_units)
+        )
+        search_r_val = float(
+            self.search_radius.value
+            if self.search_radius.units is pos_units
+            else self.search_radius.to_value(pos_units)
+        )
+        H_scale = (
+            float((self.cosmology["H"] * pos_units).to_value(vel_units))
+            if (hubble or pseudo_evolve)
+            else 0.0
+        )
+        pseudo_coeff = (
+            float(self.cosmology["pseudo_evolution_coeff"]) if pseudo_evolve else 0.0
+        )
+        v_fast = (
+            0.25 * float(self.Vmax_soft.to_value(vel_units)) if fast_outflows else 0.0
+        )
+        u_raw = None
+        if internal_energies is not None:
+            v2_units = vel_units**2
+            u_raw = (
+                internal_energies.ndview
+                if internal_energies.units == v2_units
+                else internal_energies.to_value(v2_units)
+            )
 
-        # Initialise a list for saving the results since
-        # the units will depend on flow_type
-        flow_rates = 2 * len(R_fracs) * [0]
-        if fast_outflows:
-            flow_rates += len(R_fracs) * [0]
-
+        # Output layout: [inflow(0.1R, 0.3R, R), outflow(0.1R, 0.3R, R), (optional fast outflow)]
+        R_fracs = (0.1, 0.3, 1.0)
+        flow_rates = np.zeros((3 if fast_outflows else 2) * 3, dtype=np.float64)
         for i_R, R_frac in enumerate(R_fracs):
-            # Remove particles outside spherical shell
-            R = R_frac * self.SO_r
+            R = R_frac * so_r_val
             dR = 0.1 * R
-            if R + (dR / 2) > self.search_radius:
+            # Outer edge of shell may exceed the loaded particle search sphere
+            if R + 0.5 * dR > search_r_val:
                 raise SearchRadiusTooSmallError
-            r_mask = (R - (dR / 2) < radii) & (radii < R + (dR / 2))
-
-            # Use CoM velocity of all particles with R_frac * self.SO_r
-            vcom = {
-                0.1: self.vcom_ten_percent,
-                0.3: self.vcom_thirty_percent,
-                1: self.vcom,
-            }[R_frac]
-
-            # This shouldn't happen, but HaloCentre doesn't actually need to
-            # be on top of a particle
-            if vcom is None:
-                vcom = np.zeros(3) * self.vcom.units
-
-            # Calculate radial velocity by subtracting CoM velocity and
-            # taking dot product with r_hat
-            r_hat = positions[r_mask] / np.stack(3 * [radii[r_mask]], axis=1)
-            v_r = np.sum((velocities[r_mask] - vcom[None, :]) * r_hat, axis=1)
-            # Adding Hubble flow term
-            if hubble:
-                v_r += radii[r_mask] * self.cosmology["H"]
-            # Account for expansion of R_SO. The coefficient depends on the
-            # SO definition, and is set when this calculation is constructed.
-            if pseudo_evolve:
-                v_r -= (
-                    R * self.cosmology["H"] * self.cosmology["pseudo_evolution_coeff"]
+            r_mask = (radii_raw > R - 0.5 * dR) & (radii_raw < R + 0.5 * dR)
+            if not np.any(r_mask):
+                continue
+            vcom = (
+                self.vcom_ten_percent
+                if R_frac == 0.1
+                else (self.vcom_thirty_percent if R_frac == 0.3 else self.vcom)
+            )
+            vcom_val = (
+                np.zeros(3, dtype=np.float64)
+                if vcom is None
+                else (
+                    vcom.ndview if vcom.units is vel_units else vcom.to_value(vel_units)
                 )
+            )
 
-            # Calculate different flow types
-            # We want both the inflow and outflow rates to be positive values
+            # Radial velocity relative to the shell's reference frame (with optional Hubble / pseudo-evolution terms)
+            p_s, r_s = pos_raw[r_mask], radii_raw[r_mask]
+            v_rel = vel_raw[r_mask] - vcom_val[None, :]
+            v_r = np.sum(v_rel * p_s, axis=1) / r_s
+            if hubble:
+                v_r = v_r + r_s * H_scale
+            if pseudo_evolve:
+                v_r = v_r - R * H_scale * pseudo_coeff
+
+            # Per-particle flux contribution before dividing by shell thickness dR
+            m_s = mass_raw[r_mask]
             if flow_type == "mass":
-                flow_rate = masses[r_mask] * np.abs(v_r)
+                flow_rate = m_s * np.abs(v_r)
             elif flow_type == "energy":
-                # Subtract CoM velocity
-                proper_vel = velocities[r_mask] - vcom[None, :]
-                kinetic = 0.5 * np.sqrt(np.sum(proper_vel**2, axis=1)) ** 2
                 flow_rate = (
-                    masses[r_mask] * np.abs(v_r) * (kinetic + internal_energies[r_mask])
+                    m_s
+                    * np.abs(v_r)
+                    * (0.5 * np.sum(v_rel * v_rel, axis=1) + u_raw[r_mask])
                 )
             elif flow_type == "momentum":
-                # Calculate sound speed squared assuming gamma = 5/3
-                gamma = 5.0 / 3.0
-                sq_sound_speed = (gamma - 1) * gamma * internal_energies[r_mask]
-                # Calculate momentum flux, second term accounts for pressure
-                flow_rate = masses[r_mask] * (v_r**2 + (sq_sound_speed / gamma))
+                flow_rate = m_s * (v_r * v_r + (2.0 / 3.0) * u_raw[r_mask])
 
-            # Determine total outflow/inflow rates
-            inflow = np.sum(flow_rate[v_r < 0]) / dR
-            outflow = np.sum(flow_rate[v_r > 0]) / dR
-            flow_rates[i_R] = inflow
-            flow_rates[i_R + len(R_fracs)] = outflow
-
-            # Save fast outflow rates
+            inv_dR = 1.0 / dR
+            flow_rates[i_R] = float(np.sum(flow_rate[v_r < 0.0])) * inv_dR
+            flow_rates[i_R + 3] = float(np.sum(flow_rate[v_r > 0.0])) * inv_dR
             if fast_outflows:
-                fast_mask = v_r > 0.25 * self.Vmax_soft
-                fast_outflow = np.sum(flow_rate[fast_mask]) / dR
-                flow_rates[i_R + 2 * len(R_fracs)] = fast_outflow
+                flow_rates[i_R + 6] = float(np.sum(flow_rate[v_r > v_fast])) * inv_dR
 
-        return unyt.unyt_array(flow_rates)
+        out_units = (
+            mass_units
+            * (vel_units ** {"mass": 1, "momentum": 2, "energy": 3}[flow_type])
+            / pos_units
+        )
+        return unyt.unyt_array(
+            flow_rates,
+            units=out_units,
+            registry=out_units.registry,
+            bypass_validation=True,
+        )
+
+    @lazy_property
+    def _gas_flow_shells(self):
+        """Precompute 3-shell particle indices and radial velocities once across all 15 gas flow rates."""
+        # Use pre-SO contiguous gas slice (shells at R_SO extend outside R_SO)
+        sl = self._pre_slices[0]
+        pos, vel, radii, masses = (
+            self.shared.position[sl],
+            self.shared.velocity[sl],
+            self.shared.radius[sl],
+            self.shared.mass[sl],
+        )
+        pos_units, vel_units, mass_units = pos.units, vel.units, masses.units
+        pos_raw, vel_raw, radii_raw, mass_raw = (
+            pos.ndview,
+            vel.ndview,
+            radii.ndview,
+            masses.ndview,
+        )
+        so_r_val = self._so_r_val
+        search_r_val = float(
+            self.search_radius.value
+            if self.search_radius.units is pos_units
+            else self.search_radius.to_value(pos_units)
+        )
+        H_scale = float((self.cosmology["H"] * pos_units).to_value(vel_units))
+        pseudo_coeff = float(self.cosmology["pseudo_evolution_coeff"])
+
+        # Each shell tuple stores (idx, 1/dR, mass, v_r, |v_r|, inflow_mask, outflow_mask, v_rel)
+        shells = []
+        for R_frac in (0.1, 0.3, 1.0):
+            R = R_frac * so_r_val
+            dR = 0.1 * R
+            if R + 0.5 * dR > search_r_val:
+                raise SearchRadiusTooSmallError
+            idx = np.flatnonzero(
+                (radii_raw > R - 0.5 * dR) & (radii_raw < R + 0.5 * dR)
+            )
+            if idx.size == 0:
+                shells.append(None)
+                continue
+            vcom = (
+                self.vcom_ten_percent
+                if R_frac == 0.1
+                else (self.vcom_thirty_percent if R_frac == 0.3 else self.vcom)
+            )
+            vcom_val = (
+                np.zeros(3, dtype=np.float64)
+                if vcom is None
+                else (
+                    vcom.ndview if vcom.units is vel_units else vcom.to_value(vel_units)
+                )
+            )
+            # Radial velocity with pseudo-evolution correction (hubble=False for gas flow rates)
+            v_rel = vel_raw[idx] - vcom_val[None, :]
+            v_r = (
+                np.sum(v_rel * pos_raw[idx], axis=1) / radii_raw[idx]
+                - R * H_scale * pseudo_coeff
+            )
+            shells.append(
+                (
+                    idx,
+                    1.0 / dR,
+                    mass_raw[idx],
+                    v_r,
+                    np.abs(v_r),
+                    v_r < 0.0,
+                    v_r > 0.0,
+                    v_rel,
+                )
+            )
+        return shells, pos_units, vel_units, mass_units
+
+    @lazy_property
+    def _gas_flow_shell_temps(self):
+        """Gas temperatures (in K) sliced only for particles inside the 3 flow shells."""
+        t_dset = self.get_dataset("PartType0/Temperatures")
+        k_unit = unyt.Unit("K", registry=t_dset.units.registry)
+        scale = (
+            1.0
+            if t_dset.units == k_unit
+            else float((1.0 * t_dset.units).to_value(k_unit))
+        )
+        t_raw = t_dset.ndview
+        return [
+            None if s is None else t_raw[s[0]] * scale for s in self._gas_flow_shells[0]
+        ]
+
+    @lazy_property
+    def _gas_flow_shell_u(self):
+        """Specific internal energies (in vel^2 units) sliced only for flow-shell gas particles."""
+        v2_units = self._gas_flow_shells[2] ** 2
+        u_dset = self.get_dataset("PartType0/InternalEnergies")
+        scale = (
+            1.0
+            if u_dset.units == v2_units
+            else float((1.0 * u_dset.units).to_value(v2_units))
+        )
+        u_raw = u_dset.ndview
+        return [
+            None if s is None else u_raw[s[0]] * scale for s in self._gas_flow_shells[0]
+        ]
+
+    @lazy_property
+    def _gas_flow_shell_ke(self):
+        """Specific kinetic energies (0.5 * |v_rel|^2) for flow-shell gas particles."""
+        return [
+            None if s is None else 0.5 * np.sum(s[7] * s[7], axis=1)
+            for s in self._gas_flow_shells[0]
+        ]
+
+    @lazy_property
+    def _gas_flow_shell_fast(self):
+        """Fast-outflow masks (v_r > 0.25 * Vmax_soft) for flow-shell gas particles."""
+        v_fast = 0.25 * float(self.Vmax_soft.to_value(self._gas_flow_shells[2]))
+        return [
+            None if s is None else (s[3] > v_fast) for s in self._gas_flow_shells[0]
+        ]
 
     @lazy_property
     def DarkMatterMassFlowRate(self) -> unyt.unyt_array:
@@ -2862,14 +3086,14 @@ class SOParticleData:
         """
         if (self.Ndm == 0) or (not self.compute_flow_rates):
             return None
-
-        # Particles outside the SO radius are required to calculate the
-        # flow through the SO radius
-        mass = self.get_dataset("PartType1/Masses")
-        pos = self.get_dataset(f"PartType1/Coordinates") - self.centre[None, :]
-        vel = self.get_dataset("PartType1/Velocities")
-
-        return self.calculate_flow_rate("mass", pos, mass, vel)
+        sl = self._pre_slices[1]
+        return self.calculate_flow_rate(
+            "mass",
+            self.shared.position[sl],
+            self.shared.mass[sl],
+            self.shared.velocity[sl],
+            radii=self.shared.radius[sl],
+        )
 
     @lazy_property
     def StellarMassFlowRate(self) -> unyt.unyt_array:
@@ -2878,14 +3102,32 @@ class SOParticleData:
         """
         if (self.Nstar == 0) or (not self.compute_flow_rates):
             return None
+        sl = self._pre_slices[4]
+        return self.calculate_flow_rate(
+            "mass",
+            self.shared.position[sl],
+            self.shared.mass[sl],
+            self.shared.velocity[sl],
+            radii=self.shared.radius[sl],
+        )
 
-        # Particles outside the SO radius are required to calculate the
-        # flow through the SO radius
-        mass = self.get_dataset("PartType4/Masses")
-        pos = self.get_dataset(f"PartType4/Coordinates") - self.centre[None, :]
-        vel = self.get_dataset("PartType4/Velocities")
-
-        return self.calculate_flow_rate("mass", pos, mass, vel)
+    def _gas_species_mass_flow_rate(self, weight_fn) -> unyt.unyt_array:
+        shells, pos_units, vel_units, mass_units = self._gas_flow_shells
+        flow_rates = np.zeros(6, dtype=np.float64)
+        for i_R, s in enumerate(shells):
+            if s is None:
+                continue
+            idx, inv_dR, mass, _, abs_vr, in_m, out_m, _ = s
+            fr = mass * weight_fn(idx) * abs_vr
+            flow_rates[i_R] = float(np.sum(fr[in_m])) * inv_dR
+            flow_rates[i_R + 3] = float(np.sum(fr[out_m])) * inv_dR
+        out_units = mass_units * vel_units / pos_units
+        return unyt.unyt_array(
+            flow_rates,
+            units=out_units,
+            registry=out_units.registry,
+            bypass_validation=True,
+        )
 
     @lazy_property
     def HIMassFlowRate(self) -> unyt.unyt_array:
@@ -2894,24 +3136,17 @@ class SOParticleData:
         """
         if (self.Ngas == 0) or (not self.compute_flow_rates):
             return None
-
-        # Particles outside the SO radius are required to calculate the
-        # flow through the SO radius
-        pos = self.get_dataset(f"PartType0/Coordinates") - self.centre[None, :]
-        vel = self.get_dataset("PartType0/Velocities")
         i_H = self.snapshot_datasets.get_column_index(
             "PartType0/ElementMassFractions", "Hydrogen"
         )
         i_HI = self.snapshot_datasets.get_column_index(
             "PartType0/SpeciesFractions", "HI"
         )
-        mass = (
-            self.get_dataset("PartType0/Masses")
-            * self.get_dataset("PartType0/ElementMassFractions")[:, i_H]
-            * self.get_dataset("PartType0/SpeciesFractions")[:, i_HI]
+        elem = self.get_dataset("PartType0/ElementMassFractions").ndview
+        spec = self.get_dataset("PartType0/SpeciesFractions").ndview
+        return self._gas_species_mass_flow_rate(
+            lambda idx: elem[idx, i_H] * spec[idx, i_HI]
         )
-
-        return self.calculate_flow_rate("mass", pos, mass, vel)
 
     @lazy_property
     def H2MassFlowRate(self) -> unyt.unyt_array:
@@ -2920,26 +3155,17 @@ class SOParticleData:
         """
         if (self.Ngas == 0) or (not self.compute_flow_rates):
             return None
-
-        # Particles outside the SO radius are required to calculate the
-        # flow through the SO radius
-        pos = self.get_dataset(f"PartType0/Coordinates") - self.centre[None, :]
-        vel = self.get_dataset("PartType0/Velocities")
         i_H = self.snapshot_datasets.get_column_index(
             "PartType0/ElementMassFractions", "Hydrogen"
         )
         i_H2 = self.snapshot_datasets.get_column_index(
             "PartType0/SpeciesFractions", "H2"
         )
-        # Factor of two needed since we want mass fraction not number
-        mass = (
-            self.get_dataset("PartType0/Masses")
-            * self.get_dataset("PartType0/ElementMassFractions")[:, i_H]
-            * self.get_dataset("PartType0/SpeciesFractions")[:, i_H2]
-            * 2
+        elem = self.get_dataset("PartType0/ElementMassFractions").ndview
+        spec = self.get_dataset("PartType0/SpeciesFractions").ndview
+        return self._gas_species_mass_flow_rate(
+            lambda idx: 2.0 * elem[idx, i_H] * spec[idx, i_H2]
         )
-
-        return self.calculate_flow_rate("mass", pos, mass, vel)
 
     @lazy_property
     def MetalMassFlowRate(self) -> unyt.unyt_array:
@@ -2948,49 +3174,65 @@ class SOParticleData:
         """
         if (self.Ngas == 0) or (not self.compute_flow_rates):
             return None
-
-        # Particles outside the SO radius are required to calculate the
-        # flow through the SO radius
-        pos = self.get_dataset(f"PartType0/Coordinates") - self.centre[None, :]
-        vel = self.get_dataset("PartType0/Velocities")
-        mass = self.get_dataset("PartType0/Masses") * self.get_dataset(
-            "PartType0/MetalMassFractions"
-        )
-
-        return self.calculate_flow_rate("mass", pos, mass, vel)
+        z_raw = self.get_dataset("PartType0/MetalMassFractions").ndview
+        return self._gas_species_mass_flow_rate(lambda idx: z_raw[idx])
 
     def _calculate_temperature_constrained_gas_flow_rate(
         self, flow_type, Tmin=None, Tmax=None
     ):
         """
         Helper function for calculating the flow rate of gas particles
-        masked based on their temperature.
+        masked based on their temperature, reusing shared shell geometry.
         """
+        shells, pos_units, vel_units, mass_units = self._gas_flow_shells
+        shell_temps = self._gas_flow_shell_temps
+        shell_fast = self._gas_flow_shell_fast
+        shell_u = (
+            self._gas_flow_shell_u if flow_type in ("energy", "momentum") else None
+        )
+        shell_ke = self._gas_flow_shell_ke if flow_type == "energy" else None
+        tmin_val = float(Tmin.to_value("K")) if Tmin is not None else None
+        tmax_val = float(Tmax.to_value("K")) if Tmax is not None else None
 
-        # Particles outside the SO radius are required to calculate the
-        # flow through the SO radius
-        mass = self.get_dataset("PartType0/Masses")
-        pos = self.get_dataset(f"PartType0/Coordinates") - self.centre[None, :]
-        vel = self.get_dataset("PartType0/Velocities")
-        temp = self.get_dataset("PartType0/Temperatures")
-        internal_energies = None
+        flow_rates = np.zeros(9, dtype=np.float64)
+        for i_R, s in enumerate(shells):
+            if s is None:
+                continue
+            t = shell_temps[i_R]
+            t_mask = t > 0.0
+            if tmin_val is not None:
+                t_mask &= t > tmin_val
+            if tmax_val is not None:
+                t_mask &= t < tmax_val
+            if not np.any(t_mask):
+                continue
+            _, inv_dR, mass, v_r, abs_vr, in_m, out_m, _ = s
+            m_s = mass[t_mask]
+            if flow_type == "mass":
+                fr = m_s * abs_vr[t_mask]
+            elif flow_type == "energy":
+                fr = (
+                    m_s
+                    * abs_vr[t_mask]
+                    * (shell_ke[i_R][t_mask] + shell_u[i_R][t_mask])
+                )
+            elif flow_type == "momentum":
+                vr_s = v_r[t_mask]
+                fr = m_s * (vr_s * vr_s + (2.0 / 3.0) * shell_u[i_R][t_mask])
+            flow_rates[i_R] = float(np.sum(fr[in_m[t_mask]])) * inv_dR
+            flow_rates[i_R + 3] = float(np.sum(fr[out_m[t_mask]])) * inv_dR
+            flow_rates[i_R + 6] = float(np.sum(fr[shell_fast[i_R][t_mask]])) * inv_dR
 
-        mask = temp > 0 * unyt.K  # Initialise mask with all true
-        if Tmin is not None:
-            mask &= temp > Tmin
-        if Tmax is not None:
-            mask &= temp < Tmax
-
-        if flow_type in ["energy", "momentum"]:
-            internal_energies = self.get_dataset("PartType0/InternalEnergies")[mask]
-
-        return self.calculate_flow_rate(
-            flow_type,
-            pos[mask],
-            mass[mask],
-            vel[mask],
-            fast_outflows=True,
-            internal_energies=internal_energies,
+        out_units = (
+            mass_units
+            * (vel_units ** {"mass": 1, "momentum": 2, "energy": 3}[flow_type])
+            / pos_units
+        )
+        return unyt.unyt_array(
+            flow_rates,
+            units=out_units,
+            registry=out_units.registry,
+            bypass_validation=True,
         )
 
     @lazy_property
