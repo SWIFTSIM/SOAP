@@ -11,7 +11,7 @@ def sleepy_recv(comm, tag, status=None):
     at min_delay up to a limit of max_delay. Sleeps between checks.
     """
     min_delay = 1.0e-5
-    max_delay = 5.0
+    max_delay = 0.05
     request = comm.irecv(tag=tag)
     delay = min_delay
     while True:
