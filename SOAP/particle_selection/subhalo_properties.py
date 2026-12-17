@@ -318,6 +318,94 @@ class SubhaloParticleData:
         return self.mass_dust.sum()
 
     @lazy_property
+    def gas_element_fractions(self) -> unyt.unyt_array:
+        """
+        Element fractions of the gas particles.
+        """
+        if self.Ngas == 0:
+            return None
+        return self.get_dataset("PartType0/ElementMassFractions")[self.gas_mask_all]
+
+    @lazy_property
+    def gas_mass_H(self) -> unyt.unyt_array:
+        """
+        Hydrogen mass in gas particles.
+        """
+        if self.Ngas == 0:
+            return None
+        return (
+            self.gas_element_fractions[
+                :,
+                self.snapshot_datasets.get_column_index(
+                    "PartType0/ElementMassFractions", "Hydrogen"
+                ),
+            ]
+            * self.mass_gas
+        )
+
+    @lazy_property
+    def gas_species_fractions(self) -> unyt.unyt_array:
+        """
+        Ion/molecule fractions in gas particles.
+        """
+        if self.Ngas == 0:
+            return None
+        return self.get_dataset("PartType0/SpeciesFractions")[self.gas_mask_all]
+
+    @lazy_property
+    def gas_mass_HI(self) -> unyt.unyt_array:
+        """
+        Atomic hydrogen mass in gas particles.
+        """
+        if self.Ngas == 0:
+            return None
+        return (
+            self.gas_mass_H
+            * self.gas_species_fractions[
+                :,
+                self.snapshot_datasets.get_column_index(
+                    "PartType0/SpeciesFractions", "HI"
+                ),
+            ]
+        )
+
+    @lazy_property
+    def gas_mass_H2(self) -> unyt.unyt_array:
+        """
+        Molecular hydrogen mass in gas particles.
+        """
+        if self.Ngas == 0:
+            return None
+        return (
+            self.gas_mass_H
+            * self.gas_species_fractions[
+                :,
+                self.snapshot_datasets.get_column_index(
+                    "PartType0/SpeciesFractions", "H2"
+                ),
+            ]
+            * 2.0
+        )
+
+    @lazy_property
+    def AtomicHydrogenMass(self) -> unyt.unyt_quantity:
+        """
+        Atomic hydrogen mass in gas.
+        """
+        if self.Ngas == 0:
+            return None
+        return self.gas_mass_HI.sum()
+
+    @lazy_property
+    def MolecularHydrogenMass(self) -> unyt.unyt_quantity:
+        """
+        Molecular hydrogen mass in gas.
+        """
+        if self.Ngas == 0:
+            return None
+        return self.gas_mass_H2.sum()
+
+    @lazy_property
     def gas_total_dust_mass_fractions(self) -> unyt.unyt_array:
         """
         Total dust mass fractions in gas particles.
@@ -2418,6 +2506,8 @@ class SubhaloProperties(HaloProperty):
             "DM_R_vmax_soft",
             "spin_parameter",
             "DustMass",
+            "AtomicHydrogenMass",
+            "MolecularHydrogenMass",
             "HalfMassRadiusTot",
             "HalfMassRadiusDust",
             "HalfMassRadiusGas",
