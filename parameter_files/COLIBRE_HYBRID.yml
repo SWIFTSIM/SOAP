@@ -626,6 +626,7 @@ SubhaloProperties:
     AngularMomentumDarkMatter: general
     AngularMomentumGas: general
     AngularMomentumStars: general
+    AtomicHydrogenMass: true
     BlackHolesDynamicalMass: true
     BlackHolesLastEventScalefactor: true
     BlackHolesSubgridMass: true
@@ -704,6 +705,7 @@ SubhaloProperties:
     MostMassiveBlackHoleTotalAccretedMass: false
     MostMassiveBlackHoleFormationScalefactor: true
     MostMassiveBlackHoleSpin: true
+    MolecularHydrogenMass: true
     NumberOfBlackHoleParticles: true
     NumberOfDarkMatterParticles: true
     NumberOfGasParticles: true
