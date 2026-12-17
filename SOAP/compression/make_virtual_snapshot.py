@@ -62,6 +62,51 @@ def update_vds_paths(dset, modify_function):
     del f[tmp_path]
 
 
+def copy_attributes(src, dst):
+    """
+    Copy the attributes of HDF5 object src to dst, keeping their data types
+    """
+    for name in src.attrs:
+        dtype = src.attrs.get_id(name).dtype
+        dst.attrs.create(name, src.attrs[name], dtype=dtype)
+
+
+def copy_group(src, dst_parent, name):
+    """
+    Recursively copy the HDF5 group src to dst_parent[name], including its
+    attributes, datasets, subgroups and soft links.
+
+    We don't use h5py's Group.copy() (H5Ocopy), since copying groups with
+    many variable length string attributes (e.g. the SWIFT Parameters group,
+    which has its attributes in dense storage) can segfault in HDF5 1.12.3.
+    """
+    dst = dst_parent.create_group(name)
+    copy_attributes(src, dst)
+    for key in src:
+        link = src.get(key, getlink=True)
+        if isinstance(link, h5py.SoftLink):
+            dst[key] = h5py.SoftLink(link.path)
+        elif isinstance(src[key], h5py.Group):
+            copy_group(src[key], dst, key)
+        else:
+            dset = src[key]
+            dst.create_dataset(
+                key,
+                data=dset[()],
+                dtype=dset.dtype,
+                chunks=dset.chunks,
+                # Passing maxshape makes h5py chunk the dataset
+                maxshape=dset.maxshape if dset.chunks is not None else None,
+                compression=dset.compression,
+                compression_opts=dset.compression_opts,
+                shuffle=dset.shuffle,
+                fletcher32=dset.fletcher32,
+                scaleoffset=dset.scaleoffset,
+                fillvalue=dset.fillvalue,
+            )
+            copy_attributes(dset, dst[key])
+
+
 def make_virtual_snapshot(
     snapshot,
     auxiliary_snapshots,
@@ -109,7 +154,7 @@ def make_virtual_snapshot(
                     continue
                 # Copy groups with metadata
                 if not name.startswith("PartType"):
-                    infile.copy(infile[name], outfile, name=name)
+                    copy_group(infile[name], outfile, name)
                     continue
                 group = outfile.create_group(name)
                 for k, v in infile[name].attrs.items():
