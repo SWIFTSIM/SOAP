@@ -354,11 +354,19 @@ class SWIFTCellGrid:
 
             # Read cell meta data
             self.ptypes = []
+            self.zoom_in = bool(
+                np.atleast_1d(self.swift_header_group.get("ZoomIn", 0))[0]
+            )
             self.nr_cells = infile["Cells/Meta-data"].attrs["nr_cells"]
             self.dimension = infile["Cells/Meta-data"].attrs["dimension"]
             self.cell_size = unyt.unyt_array(
                 infile["Cells/Meta-data"].attrs["size"], units=comoving_length_unit
             )
+            self.cell_origin = unyt.unyt_array(
+                infile["Cells/Meta-data"].attrs.get("Origin", np.zeros(3)),
+                units=comoving_length_unit,
+            )
+            self.grid_extent = self.dimension * self.cell_size
             self.cell_centres = infile["Cells/Centres"][...]
             for name in infile["Cells/Counts"]:
                 self.ptypes.append(name)
@@ -601,15 +609,49 @@ class SWIFTCellGrid:
         return np.zeros(self.dimension, dtype=bool)
 
     def mask_region(self, mask, pos_min, pos_max):
-        imin = np.asarray(np.floor(pos_min / self.cell_size), dtype=int)
-        imax = np.asarray(np.floor(pos_max / self.cell_size), dtype=int)
-        for i in range(imin[0], imax[0] + 1):
-            ii = i % self.dimension[0]
-            for j in range(imin[1], imax[1] + 1):
-                jj = j % self.dimension[1]
-                for k in range(imin[2], imax[2] + 1):
-                    kk = k % self.dimension[2]
-                    mask[ii, jj, kk] = True
+        if self.zoom_in:
+            # Map halo search box into the shifted zoom-cell grid [cell_origin, cell_origin + grid_extent]
+            # using minimum-image coordinates relative to the zoom-grid centre, then clip to [0, dim-1]
+            # so opposite faces of the finite zoom grid never wrap onto each other.
+            box = self.boxsize.to(self.cell_size.units).value
+            origin = self.cell_origin.to(self.cell_size.units).value
+            extent = self.grid_extent.to(self.cell_size.units).value
+            csize = self.cell_size.value
+            pmin = pos_min.to(self.cell_size.units).value
+            pmax = pos_max.to(self.cell_size.units).value
+            centre_box = 0.5 * (pmin + pmax)
+            half_width = 0.5 * (pmax - pmin)
+            grid_centre = origin + 0.5 * extent
+            rel_c = (
+                (centre_box - grid_centre + 0.5 * box) % box - 0.5 * box + 0.5 * extent
+            )
+            lo = rel_c - half_width
+            hi = rel_c + half_width
+            if np.any(hi < 0.0) or np.any(lo >= extent):
+                return
+            imin = np.clip(
+                np.asarray(np.floor(lo / csize), dtype=int), 0, self.dimension - 1
+            )
+            imax = np.clip(
+                np.asarray(np.floor(hi / csize), dtype=int), 0, self.dimension - 1
+            )
+            mask[
+                imin[0] : imax[0] + 1, imin[1] : imax[1] + 1, imin[2] : imax[2] + 1
+            ] = True
+        else:
+            imin = np.asarray(
+                np.floor((pos_min - self.cell_origin) / self.cell_size), dtype=int
+            )
+            imax = np.asarray(
+                np.floor((pos_max - self.cell_origin) / self.cell_size), dtype=int
+            )
+            for i in range(imin[0], imax[0] + 1):
+                ii = i % self.dimension[0]
+                for j in range(imin[1], imax[1] + 1):
+                    jj = j % self.dimension[1]
+                    for k in range(imin[2], imax[2] + 1):
+                        kk = k % self.dimension[2]
+                        mask[ii, jj, kk] = True
 
     def read_masked_cells_to_shared_memory(
         self, property_names, mask, comm, max_ranks_reading
@@ -844,12 +886,32 @@ class SWIFTCellGrid:
         cell_complete_radius = np.zeros(self.dimension)
 
         # Make tree with the centers of the cells we did not read
+        box = self.boxsize.value
         centre_not_read = cell_centre[mask == False, :]
-        tree = scipy.spatial.cKDTree(centre_not_read, boxsize=self.boxsize.value)
+        if centre_not_read.shape[0] > 0:
+            tree = scipy.spatial.cKDTree(centre_not_read % box, boxsize=box)
+            distance, index = tree.query(cell_centre % box, 1)
+            cell_complete_radius[:, :, :] = distance.reshape(mask.shape)
+        else:
+            cell_complete_radius[:, :, :] = 0.5 * box
 
-        # For each cell, find the nearest cell we didn't read
-        distance, index = tree.query(cell_centre, 1)
-        cell_complete_radius[:, :, :] = distance.reshape(mask.shape)
+        # In zoom-in snapshots, particles outside [cell_origin, cell_origin + grid_extent]
+        # are not indexed in Cells/Counts, so bound the complete radius by the distance
+        # to the nearest imaginary unread cell centre just outside the zoom grid.
+        if self.zoom_in:
+            origin = self.cell_origin.value
+            extent = self.grid_extent.value
+            csize = self.cell_size.value
+            grid_centre = origin + 0.5 * extent
+            rel_c = (
+                (cell_centre - grid_centre + 0.5 * box) % box - 0.5 * box + 0.5 * extent
+            )
+            ext_cell_dist = np.min(
+                np.minimum(rel_c, extent - rel_c) + 0.5 * csize, axis=-1
+            )
+            cell_complete_radius = np.minimum(
+                cell_complete_radius, ext_cell_dist.reshape(mask.shape)
+            )
 
         # Get a limit on the radius within which halos in the cell have all particles
         cell_complete_radius -= 1.5 * cell_diagonal
