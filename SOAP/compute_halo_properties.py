@@ -21,6 +21,7 @@ import unyt
 from SOAP.core import (
     chunk_tasks,
     halo_centres,
+    halo_tasks,
     lustre,
     result_set,
     soap_args,
@@ -631,36 +632,50 @@ def compute_halo_properties(args=None):
     # For each chunk it returns a list with (name, size, units, description) for each
     # quantity that was calculated.
     timings = []
-    task_args = (
-        cellgrid,
-        so_cat,
-        comm_intra_node,
-        inter_node_rank,
-        timings,
-        args.max_ranks_reading,
-        scratch_file_format,
-    )
-    # Catch any errors so we can call MPI_ABORT
-    try:
-        metadata = task_queue.execute_tasks(
-            tasks,
-            args=task_args,
-            comm_all=comm_world,
-            comm_master=comm_inter_node,
-            comm_workers=comm_intra_node,
+    if so_cat.nr_halos == 0:
+        # There are no halos, so there are no chunk tasks to run. The metadata
+        # which they would have returned is determined from the halo
+        # catalogue arrays (which have zero length) and the property
+        # calculations instead, so that the (empty) output has the same
+        # structure as a catalogue with halos.
+        so_cat.stop_request_thread()
+        ref_metadata = halo_tasks.input_halo_metadata(
+            so_cat.local_halo, cellgrid.snap_unit_registry
         )
-    except Exception as e:
-        traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        comm_world.Abort(1)
+        for halo_prop in halo_prop_list:
+            ref_metadata += halo_prop.expected_metadata()
+        ref_metadata = sorted(ref_metadata, key=lambda m: m[0])
+    else:
+        task_args = (
+            cellgrid,
+            so_cat,
+            comm_intra_node,
+            inter_node_rank,
+            timings,
+            args.max_ranks_reading,
+            scratch_file_format,
+        )
+        # Catch any errors so we can call MPI_ABORT
+        try:
+            metadata = task_queue.execute_tasks(
+                tasks,
+                args=task_args,
+                comm_all=comm_world,
+                comm_master=comm_inter_node,
+                comm_workers=comm_intra_node,
+            )
+        except Exception as e:
+            traceback.print_exc()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            comm_world.Abort(1)
 
-    # Can stop the halo request thread now that all chunk tasks have executed
-    so_cat.stop_request_thread()
+        # Can stop the halo request thread now that all chunk tasks have executed
+        so_cat.stop_request_thread()
 
-    # Check metadata for consistency between chunks. Sets ref_metadata on all ranks,
-    # including those that processed no halos.
-    ref_metadata = result_set.check_metadata(metadata, comm_inter_node, comm_world)
+        # Check metadata for consistency between chunks. Sets ref_metadata on all ranks,
+        # including those that processed no halos.
+        ref_metadata = result_set.check_metadata(metadata, comm_inter_node, comm_world)
 
     # Combine chunks into a single output file
     comm_world.barrier()

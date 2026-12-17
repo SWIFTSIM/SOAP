@@ -1,5 +1,8 @@
 #!/bin/env python
 
+import numpy as np
+import unyt
+
 
 class SearchRadiusTooSmallError(Exception):
     pass
@@ -103,12 +106,32 @@ class HaloProperty:
             return build()
         return cache.get(key, build)
 
-    def expected_dataset_names(self):
+    def output_dataset_names(self, prop):
         """
-        Return the set of HDF5 dataset names that this calculation will add
-        to halo_result for the current parameter file and run configuration.
+        Return the names of the HDF5 datasets this calculation writes for the
+        property prop (a Property from the PropertyTable).
         """
-        names = set()
+        return [f"{self.group_name}/{prop.name}"]
+
+    def output_description(self, prop):
+        """
+        Return the description this calculation writes for the property prop
+        (a Property from the PropertyTable).
+        """
+        return prop.description
+
+    def expected_metadata(self):
+        """
+        Return the metadata of every HDF5 dataset that this calculation will
+        add to halo_result for the current parameter file and run
+        configuration, as a list of
+        (name, shape, units, dtype, description, physical, a_exponent)
+        tuples sorted by name. This is the same as the metadata returned by
+        ResultSet.get_metadata() for halos which have been processed, and is
+        used to write the output when there are no halos.
+        """
+        registry = self.unit_registry
+        metadata = []
         for prop in self.property_list.values():
             # Skip properties disabled in the parameter file
             if not self.property_filters[prop.name]:
@@ -116,7 +139,39 @@ class HaloProperty:
             # Skip non-DMO properties for DMO runs
             if self.category_filter.dmo and not prop.dmo_property:
                 continue
-            names.add(f"{self.group_name}/{prop.name}")
+            shape = (prop.shape,) if prop.shape > 1 else ()
+            unit = unyt.Unit(prop.unit, registry=registry)
+            if not prop.output_physical:
+                unit = unit * unyt.Unit("a", registry=registry) ** prop.a_scale_exponent
+            for name in self.output_dataset_names(prop):
+                metadata.append(
+                    (
+                        name,
+                        shape,
+                        unit,
+                        np.dtype(prop.dtype),
+                        self.output_description(prop),
+                        prop.output_physical,
+                        prop.a_scale_exponent,
+                    )
+                )
             if getattr(self, "record_timings", False):
-                names.add(f"{self.group_name}/{prop.name}_time")
-        return names
+                metadata.append(
+                    (
+                        f"{self.group_name}/{prop.name}_time",
+                        (),
+                        unyt.dimensionless,
+                        np.dtype(np.float32),
+                        "Time taken in seconds",
+                        True,
+                        None,
+                    )
+                )
+        return sorted(metadata, key=lambda m: m[0])
+
+    def expected_dataset_names(self):
+        """
+        Return the set of HDF5 dataset names that this calculation will add
+        to halo_result for the current parameter file and run configuration.
+        """
+        return {metadata[0] for metadata in self.expected_metadata()}

@@ -174,20 +174,22 @@ class SOCatalogue:
         for name in local_halo:
             local_halo[name] = psort.repartition(local_halo[name], ndesired, comm=comm)
 
-        # Exit if we don't have any halos
-        if (total_nr_halos == 0) and (comm_rank == 0):
-            print("No halos found, aborting run", flush=True)
-            comm.Abort(1)
-
-        # Assign halos to chunk tasks:
-        # This sorts the halos by chunk across all MPI ranks and returns the size of each chunk.
-        chunk_size = domain_decomposition.peano_decomposition(
-            boxsize,
-            local_halo,
-            args.chunks,
-            comm,
-            args.separate_chunks,
-        )
+        if total_nr_halos == 0:
+            # There are no halos (e.g. at high redshift), so there are no
+            # chunks to process. An empty catalogue will be written.
+            if comm_rank == 0:
+                print("No halos found, an empty catalogue will be written", flush=True)
+            chunk_size = np.zeros(0, dtype=int)
+        else:
+            # Assign halos to chunk tasks:
+            # This sorts the halos by chunk across all MPI ranks and returns the size of each chunk.
+            chunk_size = domain_decomposition.peano_decomposition(
+                boxsize,
+                local_halo,
+                args.chunks,
+                comm,
+                args.separate_chunks,
+            )
         self.nr_chunks = chunk_size.shape[0]
 
         # Store total number of halos

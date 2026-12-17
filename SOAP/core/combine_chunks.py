@@ -222,27 +222,37 @@ def combine_chunks(
     Combine the per-chunk output files into a single, sorted output
     """
 
-    # Open the per-chunk scratch files
-    scratch_file = phdf5.MultiFile(
-        scratch_file_format, file_idx=range(nr_chunks), comm=comm_world
-    )
+    if nr_chunks == 0:
+        # There are no halos, so there are no chunk files to read. We still
+        # write a catalogue with all the datasets present, but with zero length.
+        order = np.zeros(0, dtype=np.int64)
+        cell_counts = np.zeros(cellgrid.nr_cells[0], dtype=np.int64)
+    else:
+        # Open the per-chunk scratch files
+        scratch_file = phdf5.MultiFile(
+            scratch_file_format, file_idx=range(nr_chunks), comm=comm_world
+        )
 
-    # Determine units of halo centres:
-    # ref_metadata is a list of (name, dimensions, units, description) for each property.
-    cofp_metadata = [rm for rm in ref_metadata if rm[0] == "InputHalos/HaloCentre"][0]
-    cofp_units = cofp_metadata[2]
+        # Determine units of halo centres:
+        # ref_metadata is a list of (name, dimensions, units, description) for each property.
+        cofp_metadata = [rm for rm in ref_metadata if rm[0] == "InputHalos/HaloCentre"][
+            0
+        ]
+        cofp_units = cofp_metadata[2]
 
-    # Sort halos based on what cell their centre is in
-    with MPITimer(
-        "Establishing ordering of halos based on SWIFT cell structure", comm_world
-    ):
-        halo_cofp = scratch_file.read("InputHalos/HaloCentre") * cofp_units
-        halo_index = scratch_file.read("InputHalos/HaloCatalogueIndex")
-        order, cell_counts = spatial_sort(halo_cofp, halo_index, cellgrid, comm_world)
+        # Sort halos based on what cell their centre is in
+        with MPITimer(
+            "Establishing ordering of halos based on SWIFT cell structure", comm_world
+        ):
+            halo_cofp = scratch_file.read("InputHalos/HaloCentre") * cofp_units
+            halo_index = scratch_file.read("InputHalos/HaloCatalogueIndex")
+            order, cell_counts = spatial_sort(
+                halo_cofp, halo_index, cellgrid, comm_world
+            )
 
-        # Free up some memory
-        del halo_cofp
-        del halo_index
+            # Free up some memory
+            del halo_cofp
+            del halo_index
 
     # Determine total number of halos
     total_nr_halos = comm_world.allreduce(len(order))
@@ -517,6 +527,12 @@ def combine_chunks(
 
             outfile.close()
     comm_world.barrier()
+
+    # With no halos all the datasets have zero length, so we're done
+    if total_nr_halos == 0:
+        if comm_world.Get_rank() == 0:
+            print(f"There are no halos, so {output_file} is an empty catalogue")
+        return
 
     # Reopen the output file for writing by all ranks.
     outfile = parallel_io.open_collective(output_file, "r+", comm_world)
