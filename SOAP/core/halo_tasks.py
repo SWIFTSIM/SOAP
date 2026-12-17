@@ -343,7 +343,6 @@ def input_halo_metadata(halo_arrays, unit_registry):
     return sorted(metadata, key=lambda m: m[0])
 
 
-
 def process_halos(
     comm,
     unit_registry,

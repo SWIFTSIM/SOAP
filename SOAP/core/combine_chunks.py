@@ -235,9 +235,9 @@ def combine_chunks(
 
         # Determine units of halo centres:
         # ref_metadata is a list of (name, dimensions, units, description) for each property.
-        cofp_metadata = [
-            rm for rm in ref_metadata if rm[0] == "InputHalos/HaloCentre"
-        ][0]
+        cofp_metadata = [rm for rm in ref_metadata if rm[0] == "InputHalos/HaloCentre"][
+            0
+        ]
         cofp_units = cofp_metadata[2]
 
         # Sort halos based on what cell their centre is in
