@@ -1848,23 +1848,16 @@ class ProjectedApertureProperties(HaloProperty):
                 if not dset in self.particle_properties[pgroup]:
                     self.particle_properties[pgroup].append(dset)
 
-    def expected_dataset_names(self):
+    def output_dataset_names(self, prop):
         """
         ProjectedApertureProperties writes each property under three projection
-        sub-groups (projx/projy/projz), with the optional timing dataset stored
+        sub-groups (projx/projy/projz). The optional timing dataset is stored
         once at the aperture group level.
         """
-        names = set()
-        for prop in self.property_list.values():
-            if not self.property_filters[prop.name]:
-                continue
-            if self.category_filter.dmo and not prop.dmo_property:
-                continue
-            for projname in ("projx", "projy", "projz"):
-                names.add(f"{self.group_name}/{projname}/{prop.name}")
-            if self.record_timings:
-                names.add(f"{self.group_name}/{prop.name}_time")
-        return names
+        return [
+            f"{self.group_name}/{projname}/{prop.name}"
+            for projname in ("projx", "projy", "projz")
+        ]
 
     def calculate(
         self,

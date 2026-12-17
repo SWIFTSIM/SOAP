@@ -28,8 +28,11 @@ The following files in this directory are to help with running this script:
  - Lossy compression filters for datasets which had the wrong filter set when SOAP
    was run can be placed within `wrong_compression.yml`. The compression script will
    use the filters in this file rather than the ones in the original catalogue.
- - The script `create_empty_SOAP_catalogue.py`can be used to generate an empty SOAP
-   catalogue for snapshots that have no halos, since SOAP will not run on those snapshots.
+ - The script `create_empty_SOAP_catalogue.py` can be used to generate an empty SOAP
+   catalogue for snapshots that have no halos, by copying the structure of an existing
+   catalogue. SOAP now writes an empty catalogue itself when there are no halos, so
+   this script is only needed to match the structure of an existing catalogue (e.g.
+   one produced by an older version of SOAP).
  - The file `filters.yml` contains the serialised information for the lossy compression
    filters. These were grabbed from a SWIFT snapshot, since those filters are
    not available in h5py. The script `extract_filters.py` can generate this file.

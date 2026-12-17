@@ -3532,6 +3532,14 @@ class SOProperties(HaloProperty):
                 if not dset in self.particle_properties[pgroup]:
                     self.particle_properties[pgroup].append(dset)
 
+    def output_description(self, prop):
+        """
+        The SO property descriptions describe the radius of the SO.
+        """
+        return prop.description.format(
+            label=self.label, core_excision=self.core_excision_string
+        )
+
     def calculate(
         self,
         input_halo: Dict,
@@ -3695,9 +3703,7 @@ class SOProperties(HaloProperty):
                 {
                     f"{self.group_name}/{outputname}": (
                         SO[name],
-                        prop.description.format(
-                            label=self.label, core_excision=self.core_excision_string
-                        ),
+                        self.output_description(prop),
                         prop.output_physical,
                         prop.a_scale_exponent,
                     )

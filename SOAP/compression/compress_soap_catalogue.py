@@ -108,14 +108,18 @@ def create_lossy_dataset(file, name, shape, filter, named_columns=False):
     fprops = filterdict[filter]
     type = h5py.h5t.decode(fprops["type"])
     new_plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
-    chunk = get_chunk_shape(shape, named_columns)
-    new_plist.set_chunk(chunk)
     # Keep attributes in compact storage. Copying dense
     # variable-length string attributes segfaults in HDF5 1.12.3
     new_plist.set_attr_phase_change(65535, 65535)
-    for f in fprops["filters"]:
-        new_plist.set_filter(f[0], f[1], tuple(f[2]))
-    new_plist.set_deflate(compression_opts["compression_opts"])
+    # HDF5 can't chunk a dataset with zero elements (e.g. a catalogue with no
+    # halos), and filters require chunking, so empty datasets just get the
+    # data type of the filter
+    if shape[0] > 0:
+        chunk = get_chunk_shape(shape, named_columns)
+        new_plist.set_chunk(chunk)
+        for f in fprops["filters"]:
+            new_plist.set_filter(f[0], f[1], tuple(f[2]))
+        new_plist.set_deflate(compression_opts["compression_opts"])
     space = h5py.h5s.create_simple(shape, shape)
     h5py.h5d.create(file.id, name.encode("utf-8"), type, space, new_plist, None).close()
 
@@ -144,14 +148,20 @@ def compress_dataset(input_name, output_name, dset):
         )
         data = ifile[dset][:]
         if filter == "None":
-            if len(data.shape) == 1:
-                compression_opts["chunks"] = min(chunksize, data.shape[0])
-            else:
-                compression_opts["chunks"] = get_chunk_shape(data.shape, named_columns)
             # Keep attributes compact, see create_lossy_dataset
             dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
             dcpl.set_attr_phase_change(65535, 65535)
-            ofile.create_dataset("data", data=data, dcpl=dcpl, **compression_opts)
+            if data.shape[0] == 0:
+                # Can't chunk or compress an empty dataset, see create_lossy_dataset
+                ofile.create_dataset("data", data=data, dcpl=dcpl)
+            else:
+                if len(data.shape) == 1:
+                    compression_opts["chunks"] = min(chunksize, data.shape[0])
+                else:
+                    compression_opts["chunks"] = get_chunk_shape(
+                        data.shape, named_columns
+                    )
+                ofile.create_dataset("data", data=data, dcpl=dcpl, **compression_opts)
         else:
             create_lossy_dataset(ofile, "data", data.shape, filter, named_columns)
             ofile["data"][:] = data

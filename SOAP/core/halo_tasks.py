@@ -219,82 +219,129 @@ def process_single_halo(
 
     # Store input halo quantites
     for name in input_halo:
-        # Skip internal properties we don't need to output
-        if name in ("done", "task_id", "read_radius", "search_radius"):
-            continue
-
-        # Timing information
-        if ("_time" in name) or (name in ["n_loop", "n_process"]):
-            dataset_name = f"InputHalos/{name}"
-            arr = input_halo[name]
-            physical = True
-            a_exponent = None
-            if "_total_time" in name:
-                description = (
-                    f"Time taken in seconds spent on {name.replace('_total_time', '')}"
-                )
-            elif "_final_time" in name:
-                description = (
-                    f"Time taken in seconds spent on {name.replace('_final_time', '')}"
-                    "the final time it was calculated"
-                )
-            else:
-                description = {
-                    "process_time": "Time taken in seconds in total processing this halo",
-                    "n_loop": "Number of loops before target density was reached",
-                    "n_process": (
-                        "Number of times this halo was processed (a halo "
-                        "will have to be reprocessed if it's target density "
-                        "is not reached with the region currently loaded "
-                        "in memory)"
-                    ),
-                }[name]
-
-        # Check the property table
-        else:
-            try:
-                prop = PropertyTable.full_property_list[name]
-                dataset_name = prop.name
-                # We want to store halo finder properties within the InputHalos group
-                # Identify them using the fact that they have a prefix
-                if "/" in name:
-                    dataset_name = f"InputHalos/{dataset_name}"
-
-                dtype = prop.dtype
-                unit = unyt.Unit(prop.unit, registry=unit_registry)
-                description = prop.description
-                physical = prop.output_physical
-                a_exponent = prop.a_scale_exponent
-                if not physical:
-                    unit = unit * unyt.Unit("a", registry=unit_registry) ** a_exponent
-                # unyt_array.to() outputs a float64 array, which is dangerous for integers
-                # so don't allow this to happen
-                if np.issubdtype(input_halo[name].dtype, np.integer) or np.issubdtype(
-                    dtype, np.integer
-                ):
-                    arr = input_halo[name].astype(dtype)
-                    assert input_halo[name].units == unit
-                else:
-                    arr = input_halo[name].to(unit).astype(dtype)
-
-            # This property not present in PropertyTable. We log this fact
-            # to stdout during combine_chunks, rather than doing it here.
-            except KeyError:
-                dataset_name = f"InputHalos/{name}"
-                arr = input_halo[name]
-                description = "No description available"
-                physical = True
-                a_exponent = None
-
-        # Store the value
-        halo_result[dataset_name] = (
-            arr,
-            description,
-            physical,
-            a_exponent,
-        )
+        result = input_halo_result(name, input_halo[name], unit_registry)
+        if result is not None:
+            dataset_name, value = result
+            halo_result[dataset_name] = value
 
     return halo_result, None
+
+
+def input_halo_result(name, value, unit_registry):
+    """
+    Convert a quantity read from the halo catalogue (or added by SOAP, e.g.
+    timings) into the form it is written to the output.
+
+    name          - name of the quantity in the input halo dict
+    value         - unyt_array with the value(s) of the quantity
+    unit_registry - unyt registry with the snapshot units
+
+    Returns None if the quantity is not written to the output. Otherwise
+    returns (dataset_name, (arr, description, physical, a_exponent)) where
+    dataset_name is the name of the output dataset and arr the converted value.
+    """
+    # Skip internal properties we don't need to output
+    if name in ("done", "task_id", "read_radius", "search_radius"):
+        return None
+
+    # Timing information
+    if ("_time" in name) or (name in ["n_loop", "n_process"]):
+        dataset_name = f"InputHalos/{name}"
+        arr = value
+        physical = True
+        a_exponent = None
+        if "_total_time" in name:
+            description = (
+                f"Time taken in seconds spent on {name.replace('_total_time', '')}"
+            )
+        elif "_final_time" in name:
+            description = (
+                f"Time taken in seconds spent on {name.replace('_final_time', '')}"
+                "the final time it was calculated"
+            )
+        else:
+            description = {
+                "process_time": "Time taken in seconds in total processing this halo",
+                "n_loop": "Number of loops before target density was reached",
+                "n_process": (
+                    "Number of times this halo was processed (a halo "
+                    "will have to be reprocessed if it's target density "
+                    "is not reached with the region currently loaded "
+                    "in memory)"
+                ),
+            }[name]
+
+    # Check the property table
+    else:
+        try:
+            prop = PropertyTable.full_property_list[name]
+            dataset_name = prop.name
+            # We want to store halo finder properties within the InputHalos group
+            # Identify them using the fact that they have a prefix
+            if "/" in name:
+                dataset_name = f"InputHalos/{dataset_name}"
+
+            dtype = prop.dtype
+            unit = unyt.Unit(prop.unit, registry=unit_registry)
+            description = prop.description
+            physical = prop.output_physical
+            a_exponent = prop.a_scale_exponent
+            if not physical:
+                unit = unit * unyt.Unit("a", registry=unit_registry) ** a_exponent
+            # unyt_array.to() outputs a float64 array, which is dangerous for integers
+            # so don't allow this to happen
+            if np.issubdtype(value.dtype, np.integer) or np.issubdtype(
+                dtype, np.integer
+            ):
+                arr = value.astype(dtype)
+                assert value.units == unit
+            else:
+                arr = value.to(unit).astype(dtype)
+
+        # This property not present in PropertyTable. We log this fact
+        # to stdout during combine_chunks, rather than doing it here.
+        except KeyError:
+            dataset_name = f"InputHalos/{name}"
+            arr = value
+            description = "No description available"
+            physical = True
+            a_exponent = None
+
+    return dataset_name, (arr, description, physical, a_exponent)
+
+
+def input_halo_metadata(halo_arrays, unit_registry):
+    """
+    Return the metadata of the InputHalos datasets which are written for each
+    halo, as a list of (name, shape, units, dtype, description, physical,
+    a_exponent) tuples sorted by name. This is the same as the metadata
+    returned by ResultSet.get_metadata() for halos which have been processed,
+    and is used to write the output when there are no halos.
+
+    halo_arrays   - dict of unyt_arrays with the halo catalogue, with one
+                    element per halo (which may be zero length)
+    unit_registry - unyt registry with the snapshot units
+    """
+    metadata = []
+    for name in halo_arrays:
+        # Use a zero length array, so that this works with no halos
+        result = input_halo_result(name, halo_arrays[name][:0, ...], unit_registry)
+        if result is None:
+            continue
+        dataset_name, (arr, description, physical, a_exponent) = result
+        metadata.append(
+            (
+                dataset_name,
+                arr.shape[1:],
+                arr.units,
+                arr.dtype,
+                description,
+                physical,
+                a_exponent,
+            )
+        )
+    return sorted(metadata, key=lambda m: m[0])
+
 
 
 def process_halos(
