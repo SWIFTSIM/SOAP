@@ -120,7 +120,7 @@ mpirun -- python3 -u -m mpi4py SOAP/run_soap.py \
 
 echo "Setting files to read-only"
 chmod a=r "${OUTPUT_DIR}/halo_properties_${snapnum}.hdf5"
-chmod a=r "${membership_dir}"/membership_${snapnum}.*.hdf5
+chmod a=r "${membership_dir}"/membership_${snapnum}*.hdf5
 chmod a=r "${OUTPUT_DIR}/colibre_with_SOAP_membership_${snapnum}.hdf5"
 
 echo "Job complete!"

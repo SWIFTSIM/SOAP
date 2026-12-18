@@ -15,9 +15,12 @@ Usage: python scripts/COLIBRE/setup_soap.py <run_dir>
 This writes <run_dir>/SOAP-HBT/parameters.yml, using
 parameter_files/COLIBRE_THERMAL.yml or parameter_files/COLIBRE_HYBRID.yml (if
 the run used the hybrid AGN model, i.e. used_parameters.yml has a SPINJETAGN
-section), with the input and output locations set for this run. If the
-parameter file already exists it is not changed, so that all the outputs of a
-simulation are processed with the same parameters.
+section), with the input and output locations set for this run. If the run
+wrote single-file snapshots (colibre_NNNN/colibre_NNNN.hdf5 rather than
+colibre_NNNN/colibre_NNNN.0.hdf5, ...) the snapshot and membership filenames
+are set to single files. If the parameter file already exists it is not
+changed, so that all the outputs of a simulation are processed with the same
+parameters.
 
 It also writes <run_dir>/SOAP-HBT/run_soap.sh, from
 scripts/COLIBRE/run_soap_template.sh. This is rewritten every time, so rerun
@@ -25,6 +28,7 @@ this script after updating SOAP. Run <run_dir>/SOAP-HBT/run_soap.sh to submit
 the SOAP jobs (see the comments at the top of that file).
 """
 
+import glob
 import os
 import stat
 import sys
@@ -40,10 +44,30 @@ def error(message):
     sys.exit(1)
 
 
-def write_parameter_file(template, filename, sim_dir):
+def has_single_file_snapshots(run_dir):
+    """
+    Return True if the snapshots are single files (colibre_NNNN.hdf5) and
+    False if they are split over several files (colibre_NNNN.0.hdf5, ...).
+    Multi-file snapshots also have a virtual file colibre_NNNN.hdf5, so the
+    check is whether file 0 exists. The first snapshot directory is used.
+    """
+    snap_dirs = sorted(glob.glob(os.path.join(run_dir, "snapshots", "colibre_[0-9][0-9][0-9][0-9]")))
+    if len(snap_dirs) == 0:
+        error(f"No snapshot directories found in {run_dir}/snapshots")
+    name = os.path.basename(snap_dirs[0])
+    if os.path.exists(os.path.join(snap_dirs[0], f"{name}.0.hdf5")):
+        return False
+    if os.path.exists(os.path.join(snap_dirs[0], f"{name}.hdf5")):
+        return True
+    error(f"No snapshot files found in {snap_dirs[0]}")
+
+
+def write_parameter_file(template, filename, sim_dir, single_file):
     """
     Copy the template parameter file, setting the input and output locations.
-    The SOAP output is written to <sim_dir>/<sim_name>/SOAP-HBT.
+    The SOAP output is written to <sim_dir>/<sim_name>/SOAP-HBT. If
+    single_file is True the snapshot and membership filenames are set to
+    single files (without {file_nr}).
     """
     with open(template) as f:
         text = f.read()
@@ -81,6 +105,17 @@ def write_parameter_file(template, filename, sim_dir):
             error(f"Expected one line '{line.strip()}' in {template}")
     text = text.replace(membership, membership.replace("SOAP_uncompressed", "SOAP-HBT") + virtual)
     text = text.replace(properties, properties.replace("SOAP_uncompressed", "SOAP-HBT"))
+
+    if single_file:
+        snapshot = (
+            '  filename: "{sim_dir}/{sim_name}/snapshots/'
+            'colibre_{snap_nr:04d}/colibre_{snap_nr:04d}.{file_nr}.hdf5"\n'
+        )
+        membership = membership.replace("SOAP_uncompressed", "SOAP-HBT")
+        for line in [snapshot, membership]:
+            if text.count(line) != 1:
+                error(f"Expected one line '{line.strip()}' in {template}")
+            text = text.replace(line, line.replace(".{file_nr}.hdf5", ".hdf5"))
 
     with open(filename, "w") as f:
         f.write(text)
@@ -121,8 +156,9 @@ def main():
             hybrid = any(line.startswith("SPINJETAGN:") for line in f)
         model = "HYBRID" if hybrid else "THERMAL"
         template = os.path.join(SOAP_DIR, "parameter_files", f"COLIBRE_{model}.yml")
+        single_file = has_single_file_snapshots(run_dir)
         os.makedirs(soap_dir, exist_ok=True)
-        write_parameter_file(template, parameter_file, sim_dir)
+        write_parameter_file(template, parameter_file, sim_dir, single_file)
         print(f"Created {parameter_file} from {template}")
     os.makedirs(os.path.join(soap_dir, "logs"), exist_ok=True)
 
