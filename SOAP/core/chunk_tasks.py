@@ -51,6 +51,55 @@ def box_wrap(pos, ref_pos, boxsize):
     return (pos - shift) % boxsize + shift
 
 
+def zero_invalid_averages(comm, data):
+    """
+    Set negative, infinite and NaN values of the time averaged particle
+    properties to zero. These values are caused by a bug in SWIFT (see the
+    comments below), and would otherwise make SOAP crash.
+    """
+    # Time averaged datasets, which can contain invalid values due to a bug in
+    # SWIFT.
+    averaged_datasets = {
+        "PartType0": "AveragedStarFormationRates",
+        "PartType4": "AveragedStarFormationRates",
+        "PartType5": "AveragedAccretionRates",
+    }
+    # If more than this fraction of the gas values are invalid then the positive
+    # values are probably wrong too, so we should not carry on.
+    max_invalid_gas_fraction = 0.01
+
+    warnings = []
+    for ptype, name in averaged_datasets.items():
+        if name not in data.get(ptype, {}):
+            continue
+        # View of the shared memory, without units
+        arr = data[ptype][name].local.view(np.ndarray)
+        non_finite = ~np.isfinite(arr)
+        negative = np.isfinite(arr) & (arr < 0)
+        nr_non_finite = comm.allreduce(int(np.sum(non_finite)))
+        nr_negative = comm.allreduce(int(np.sum(negative)))
+        nr_total = comm.allreduce(arr.size)
+        nr_invalid = nr_non_finite + nr_negative
+        if nr_invalid == 0:
+            continue
+
+        counts = f"({nr_non_finite} non-finite, {nr_negative} negative)"
+        if ptype == "PartType0" and nr_invalid > max_invalid_gas_fraction * nr_total:
+            raise ValueError(
+                f"{nr_invalid} of {nr_total} values of {ptype}/{name} are invalid "
+                f"{counts}. This is too many to set to zero, since the "
+                "other values are probably wrong too."
+            )
+        arr[non_finite | negative] = 0
+        data[ptype][name].sync()
+        warnings.append(
+            f"WARNING: set {nr_invalid} of {nr_total} values of {ptype}/{name} "
+            f"to zero {counts}"
+        )
+    comm.barrier()
+    return warnings
+
+
 class ChunkTask:
     """
     Each ChunkTask is a set of halos in a patch of the simulation volume
@@ -292,6 +341,18 @@ class ChunkTask:
                 "read in %d particles in %.1fs = %.1fMB/s (uncompressed)"
                 % (nr_parts, t1_read - t0_read, rate)
             )
+
+            # Remove any invalid values from the time averaged properties,
+            # which are present in some snapshots due to a bug in SWIFT
+            try:
+                warnings = zero_invalid_averages(comm, data)
+            except ValueError as err:
+                if comm_rank == 0:
+                    print(f"ERROR: chunk {self.chunk_nr}: {err}", flush=True)
+                    comm.Abort(1)
+                comm.barrier()
+            for warning in warnings:
+                message(warning)
 
             # Do periodic shift of particles to copies nearest the reference point
             for ptype in data:
