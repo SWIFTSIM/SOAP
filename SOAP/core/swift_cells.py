@@ -400,9 +400,9 @@ class SWIFTCellGrid:
                 "Cells/Centres are not a regular grid in the expected order!"
             )
         box = float(self.boxsize.value)
-        self.grid_is_periodic = np.allclose(origin, 0.0, atol=1.0e-3 * cs.min()) and np.allclose(
-            dim * cs, box, rtol=1.0e-6
-        )
+        self.grid_is_periodic = np.allclose(
+            origin, 0.0, atol=1.0e-3 * cs.min()
+        ) and np.allclose(dim * cs, box, rtol=1.0e-6)
         if self.grid_is_periodic:
             origin[:] = 0.0
         else:
@@ -626,8 +626,12 @@ class SWIFTCellGrid:
         return np.zeros(self.dimension, dtype=bool)
 
     def mask_region(self, mask, pos_min, pos_max):
-        imin = np.asarray(np.floor((pos_min - self.grid_origin) / self.cell_size), dtype=int)
-        imax = np.asarray(np.floor((pos_max - self.grid_origin) / self.cell_size), dtype=int)
+        imin = np.asarray(
+            np.floor((pos_min - self.grid_origin) / self.cell_size), dtype=int
+        )
+        imax = np.asarray(
+            np.floor((pos_max - self.grid_origin) / self.cell_size), dtype=int
+        )
         if not self.grid_is_periodic:
             # Grid covers only part of the box: no wrapping
             dim = np.asarray(self.dimension, dtype=int)
