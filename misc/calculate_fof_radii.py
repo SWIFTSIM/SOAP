@@ -133,7 +133,7 @@ if comm_rank == 0:
     print(f"Running with {comm_size} ranks")
     for k, v in vars(args).items():
         print(f"  {k}: {v}")
-    print(f'  nr_files: {fof_header["NumFilesPerSnapshot"][0]}')
+    print(f"  nr_files: {fof_header['NumFilesPerSnapshot'][0]}")
 else:
     fof_header = None
     snap_header = None
@@ -366,13 +366,12 @@ fof_file.write(
     group="Groups",
     attrs=unit_attrs,
 )
+comm.barrier()
 
 if (comm_rank == 0) and (not args.single_fof_file):
-
     # Create virtual file
     dst_filename = args.output_basename + ".hdf5"
     with h5py.File(dst_filename, "w") as dst_file:
-
         # Copy original virtual file, skip datasets
         src_filename = args.fof_basename + ".hdf5"
         with h5py.File(src_filename, "r") as src_file:
@@ -434,7 +433,6 @@ if (comm_rank == 0) and (args.n_test != 0):
         np.arange(fof.fof_groups.sizes.shape[0]), n_test, replace=False
     )
     for i_fof in tqdm.tqdm(to_test):
-
         # Create mask and load data
         snap_filename = args.snap_basename + ".hdf5"
         mask = sw.mask(snap_filename)
