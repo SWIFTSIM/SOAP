@@ -121,7 +121,7 @@ def spatial_sort(halo_cofp, halo_index, cellgrid, comm):
         .to("dimensionless")
         .value
     ).astype("int64")
-    if not cellgrid.gird_is_periodic:
+    if not cellgrid.grid_is_periodic:
         cell_indices = np.clip(
             cell_indices, 0, np.asarray(cellgrid.dimension, dtype=np.int64) - 1
         )
