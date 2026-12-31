@@ -110,12 +110,17 @@ class ChunkTask:
     the required patch of the snapshot and computes halo properties.
     """
 
-    def __init__(self, halo_prop_list=None, chunk_nr=0, nr_chunks=1):
+    def __init__(
+        self, halo_prop_list=None, chunk_nr=0, nr_chunks=1, max_ranks_repeat_pass=0
+    ):
 
         self.halo_prop_list = halo_prop_list
         self.chunk_nr = chunk_nr
         self.nr_chunks = nr_chunks
         self.shared = False
+        # limit how many halos are processed at once in repeat passes in case they
+        # have many particles:
+        self.max_ranks_repeat_pass = max_ranks_repeat_pass
 
     def __call__(
         self,
@@ -248,6 +253,7 @@ class ChunkTask:
 
         # Repeat until all halos have been done
         task_time_all_iterations = 0.0
+        iteration = 0
         while True:
 
             # Find the region we need to read in, allowing for particles outside their cells
@@ -386,6 +392,11 @@ class ChunkTask:
             message(msg)
 
             # Calculate the halo properties
+            max_active_ranks = None
+            if iteration > 0 and 0 < self.max_ranks_repeat_pass < comm_size:
+                max_active_ranks = self.max_ranks_repeat_pass
+                message(f"processing repeated halos on {max_active_ranks} ranks")
+            iteration += 1
             t0_halos = time.time()
             total_time, task_time, nr_left, nr_done, min_free_mem_gb = process_halos(
                 comm,
@@ -398,6 +409,7 @@ class ChunkTask:
                 boxsize,
                 self.halo_arrays,
                 results,
+                max_active_ranks=max_active_ranks,
             )
             t1_halos = time.time()
             task_time_all_iterations += task_time

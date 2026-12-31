@@ -81,6 +81,7 @@ _ALLOWED_KEYS = {
         "recently_heated_gas_filter",
         "cold_dense_gas_filter",
         "separate_chunks",
+        "max_ranks_repeat_pass",
     },
 }
 

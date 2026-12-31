@@ -338,4 +338,18 @@ def process_soap_args(comm, all_args):
         key=lambda x: -x["n_bound_threshold"],
     )
 
+    # limit number of haloes processed at once when repeating haloes whose search
+    # radii were too small in the first pass:
+    args.max_ranks_repeat_pass = args.calculations.get("max_ranks_repeat_pass", 0)
+    if (
+        isinstance(args.max_ranks_repeat_pass, bool)
+        or not isinstance(args.max_ranks_repeat_pass, int)
+        or args.max_ranks_repeat_pass < 0
+    ):
+        print(
+            "calculations/max_ranks_repeat_pass must be a non-negative integer",
+            flush=True,
+        )
+        comm.Abort(1)
+
     return args

@@ -354,6 +354,7 @@ def process_halos(
     boxsize,
     halo_arrays,
     results,
+    max_active_ranks=None,
 ):
     """
     This uses all of the MPI ranks on one compute node to compute halo properties
@@ -368,6 +369,10 @@ def process_halos(
 
     If a halo can't be processed because we didn't read enough particles,
     its read_radius is doubled but no entry is generated in the output.
+
+    If max_active_ranks is set, only the first max_active_ranks ranks take
+    halos and the rest wait. This limits how many halos are held in memory on
+    the node at once.
     """
     # Compute density threshold at this redshift in comoving units:
     # This determines the size of the sphere we use for all other SO quantities.
@@ -412,7 +417,8 @@ def process_halos(
     nr_done_this_rank = 0
     nr_halos_this_rank_guess = int(nr_halos_left / comm.Get_size() * 1.5)
     task_time = 0.0
-    while True:
+    is_active = (max_active_ranks is None) or (comm.Get_rank() < max_active_ranks)
+    while is_active:
 
         # Check memory usage
         if comm.Get_rank() == 0:
