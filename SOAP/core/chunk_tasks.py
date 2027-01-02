@@ -110,12 +110,26 @@ class ChunkTask:
     the required patch of the snapshot and computes halo properties.
     """
 
-    def __init__(self, halo_prop_list=None, chunk_nr=0, nr_chunks=1):
+    def __init__(
+        self,
+        halo_prop_list=None,
+        chunk_nr=0,
+        nr_chunks=1,
+        max_ranks_repeat_pass=0,
+        memory_budget_fraction=0.0,
+        memory_bytes_per_particle=200.0,
+    ):
 
         self.halo_prop_list = halo_prop_list
         self.chunk_nr = chunk_nr
         self.nr_chunks = nr_chunks
         self.shared = False
+        # limit how many halos are processed at once in repeat passes in case they
+        # have many particles:
+        self.max_ranks_repeat_pass = max_ranks_repeat_pass
+        # limit the memory used by halos processed at the same time on the node:
+        self.memory_budget_fraction = memory_budget_fraction
+        self.memory_bytes_per_particle = memory_bytes_per_particle
 
     def __call__(
         self,
@@ -248,6 +262,7 @@ class ChunkTask:
 
         # Repeat until all halos have been done
         task_time_all_iterations = 0.0
+        iteration = 0
         while True:
 
             # Find the region we need to read in, allowing for particles outside their cells
@@ -386,8 +401,20 @@ class ChunkTask:
             message(msg)
 
             # Calculate the halo properties
+            max_active_ranks = None
+            if iteration > 0 and 0 < self.max_ranks_repeat_pass < comm_size:
+                max_active_ranks = self.max_ranks_repeat_pass
+                message(f"processing repeated halos on {max_active_ranks} ranks")
+            iteration += 1
             t0_halos = time.time()
-            total_time, task_time, nr_left, nr_done, min_free_mem_gb = process_halos(
+            (
+                total_time,
+                task_time,
+                nr_left,
+                nr_done,
+                min_free_mem_gb,
+                budget_stats,
+            ) = process_halos(
                 comm,
                 cellgrid.snap_unit_registry,
                 data,
@@ -398,6 +425,9 @@ class ChunkTask:
                 boxsize,
                 self.halo_arrays,
                 results,
+                max_active_ranks=max_active_ranks,
+                memory_budget_fraction=self.memory_budget_fraction,
+                memory_bytes_per_particle=self.memory_bytes_per_particle,
             )
             t1_halos = time.time()
             task_time_all_iterations += task_time
@@ -422,6 +452,30 @@ class ChunkTask:
                     "at peak memory usage node had %.1fGB of %.1fGB memory free"
                     % (min_free_mem_gb, total_mem_gb)
                 )
+
+            # Report use of the halo memory budget. The memory the node actually
+            # used, divided by the particles reserved for at the peak, is an
+            # estimate of memory_bytes_per_particle (an overestimate, since the
+            # two peaks need not coincide and other memory is included).
+            if budget_stats is not None:
+                bs = budget_stats
+                msg = (
+                    f"halo memory budget {bs['budget_gb']:.1f}GB, "
+                    f"peak reserved {bs['peak_reserved_gb']:.1f}GB, "
+                    f"largest halo {bs['max_request_gb']:.1f}GB, "
+                    f"{bs['nr_waits']} waits totalling {bs['wait_time']:.1f}s"
+                )
+                if bs["peak_reserved_gb"] > 0 and bs["free_gb_at_start"] is not None:
+                    used_gb = bs["free_gb_at_start"] - bs["min_free_gb"]
+                    peak_particles = (
+                        bs["peak_reserved_gb"] * 1024**3 / bs["bytes_per_particle"]
+                    )
+                    msg += (
+                        f", node used {used_gb:.1f}GB for halos "
+                        f"= {used_gb * 1024**3 / peak_particles:.0f} bytes per "
+                        f"particle reserved at peak"
+                    )
+                message(msg)
 
             # Free the shared particle data
             for ptype in data:

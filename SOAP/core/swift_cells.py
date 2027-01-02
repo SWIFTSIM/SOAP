@@ -387,6 +387,31 @@ class SWIFTCellGrid:
         for ptype in self.ptypes:
             self.cell[ptype] = self.cell[ptype].reshape(self.dimension)
 
+        # Determine where the cell grid starts and whether it covers the whole box.
+        # Normally the grid starts at the origin and spans the box, but a snapshot
+        # may have been written with a grid covering only part of the box.
+        cs = np.asarray(self.cell_size.value, dtype=np.float64)
+        dim = np.asarray(self.dimension, dtype=int)
+        ijk = np.indices(dim).reshape(3, -1).T
+        origin_per_cell = self.cell_centres - (ijk + 0.5) * cs
+        origin = np.mean(origin_per_cell, axis=0)
+        if not np.allclose(origin_per_cell, origin, rtol=0.0, atol=1.0e-3 * cs.min()):
+            raise RuntimeError(
+                "Cells/Centres are not a regular grid in the expected order!"
+            )
+        box = float(self.boxsize.value)
+        self.grid_is_periodic = np.allclose(
+            origin, 0.0, atol=1.0e-3 * cs.min()
+        ) and np.allclose(dim * cs, box, rtol=1.0e-6)
+        if self.grid_is_periodic:
+            origin[:] = 0.0
+        else:
+            print(
+                f"Cell grid does not cover the periodic box: origin={origin}, "
+                f"extent={dim * cs}, box size={box}. Cells will not be wrapped."
+            )
+        self.grid_origin = unyt.unyt_array(origin, units=self.cell_size.units)
+
         # Scan files to find shape and dtype etc for all quantities in the snapshot.
         self.snap_metadata = identify_datasets(
             snap_filename, self.nr_files, self.ptypes, self.snap_unit_registry
@@ -601,8 +626,19 @@ class SWIFTCellGrid:
         return np.zeros(self.dimension, dtype=bool)
 
     def mask_region(self, mask, pos_min, pos_max):
-        imin = np.asarray(np.floor(pos_min / self.cell_size), dtype=int)
-        imax = np.asarray(np.floor(pos_max / self.cell_size), dtype=int)
+        imin = np.asarray(
+            np.floor((pos_min - self.grid_origin) / self.cell_size), dtype=int
+        )
+        imax = np.asarray(
+            np.floor((pos_max - self.grid_origin) / self.cell_size), dtype=int
+        )
+        if not self.grid_is_periodic:
+            # Grid covers only part of the box: no wrapping
+            dim = np.asarray(self.dimension, dtype=int)
+            if np.any(imax < 0) or np.any(imin >= dim):
+                return
+            imin = np.clip(imin, 0, dim - 1)
+            imax = np.clip(imax, 0, dim - 1)
         for i in range(imin[0], imax[0] + 1):
             ii = i % self.dimension[0]
             for j in range(imin[1], imax[1] + 1):

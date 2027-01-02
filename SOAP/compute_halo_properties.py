@@ -594,7 +594,14 @@ def compute_halo_properties(args=None):
     nr_chunks = so_cat.nr_chunks
     if comm_world_rank == 0:
         tasks = [
-            chunk_tasks.ChunkTask(halo_prop_list, chunk_nr, nr_chunks)
+            chunk_tasks.ChunkTask(
+                halo_prop_list,
+                chunk_nr,
+                nr_chunks,
+                args.max_ranks_repeat_pass,
+                args.halo_memory_budget_fraction,
+                args.halo_memory_bytes_per_particle,
+            )
             for chunk_nr in range(nr_chunks)
         ]
     else:

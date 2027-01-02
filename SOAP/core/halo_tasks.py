@@ -6,6 +6,7 @@ import numpy as np
 import unyt
 
 from SOAP.core import memory_use, shared_array
+from SOAP.core.memory_budget import HaloMemoryBudget
 from SOAP.core.shared_particle_data import ParticleDataCache
 from SOAP.core.dataset_names import mass_dataset, ptypes_for_so_masses
 from SOAP.particle_selection.halo_properties import SearchRadiusTooSmallError
@@ -21,6 +22,26 @@ READ_RADIUS_FACTOR = 1.5
 REPORT_RADIUS = 20.0
 
 
+def sphere_profile(mesh, data, centre, radii, boxsize, snap_mass):
+    """
+    Return the number of particles of all types, and the mass of the types
+    used for SO masses, within each of the increasing radii of centre.
+    """
+    counts = np.zeros(len(radii), dtype=np.int64)
+    masses = unyt.unyt_array(np.zeros(len(radii)), units=snap_mass)
+    for ptype in data:
+        mass = None
+        if ptype in ptypes_for_so_masses:
+            mass = data[ptype][mass_dataset(ptype)]
+        c, m = mesh[ptype].enclosed_profile_periodic(
+            centre, radii, data[ptype]["Coordinates"], boxsize, mass
+        )
+        counts += c
+        if m is not None:
+            masses += m
+    return counts, masses
+
+
 def process_single_halo(
     mesh,
     unit_registry,
@@ -32,6 +53,7 @@ def process_single_halo(
     input_halo,
     target_density,
     shared_keys=None,
+    memory_budget=None,
 ):
     """
     This computes properties for one halo and runs on a single
@@ -73,6 +95,8 @@ def process_single_halo(
 
     # Loop until we fall below the required density
     current_radius = input_halo["search_radius"]
+    particle_data = None
+    shared_particle_data = None
     while True:
         timings["n_loop"] = timings.get("n_loop", 0) + 1
 
@@ -83,26 +107,66 @@ def process_single_halo(
                 f"Halo index={input_halo['index']} has large search radius {current_radius}"
             )
 
-        # Find the mass within the search radius
-        mass_total = unyt.unyt_quantity(0.0, units=snap_mass)
-        idx = {}
-        for ptype in data:
-            pos = data[ptype]["Coordinates"]
-            idx[ptype] = mesh[ptype].query_radius_periodic(
-                input_halo["cofp"], current_radius, pos, boxsize
-            )
-            if ptype in ptypes_for_so_masses:
-                mass = data[ptype][mass_dataset(ptype)]
-                mass_total += np.sum(mass.full[idx[ptype]], dtype=float)
+        # Find the mass and number of particles within the search radius. This
+        # doesn't build index arrays, so its memory use doesn't grow with the
+        # size of the sphere.
+        radii = unyt.unyt_array([current_radius.value], units=current_radius.units)
+        n_sphere, mass_in_radii = sphere_profile(
+            mesh, data, input_halo["cofp"], radii, boxsize, snap_mass
+        )
+        n_sphere = int(n_sphere[0])
+        mass_total = mass_in_radii[0]
 
         # Find mean density in the search radius
         density = mass_total / (4.0 / 3.0 * np.pi * current_radius**3)
+
+        # If the density is too high, find in one pass over the region in memory
+        # the first radius in the sequence the loop below would try (growing by
+        # SEARCH_RADIUS_FACTOR up to read_radius) at which it is low enough,
+        # instead of querying every radius in turn.
+        if (
+            target_density is not None
+            and density > target_density
+            and current_radius < input_halo["read_radius"]
+        ):
+            read_radius = input_halo["read_radius"].to(current_radius.units)
+            trial = []
+            r = current_radius.value
+            while r < read_radius.value:
+                r = min(r * SEARCH_RADIUS_FACTOR, read_radius.value)
+                trial.append(r)
+            radii = unyt.unyt_array(trial, units=current_radius.units)
+            counts, masses = sphere_profile(
+                mesh, data, input_halo["cofp"], radii, boxsize, snap_mass
+            )
+            densities = masses / (4.0 / 3.0 * np.pi * radii**3)
+            below = np.nonzero(densities <= target_density)[0]
+            k = below[0] if len(below) > 0 else len(trial) - 1
+            timings["n_loop"] += k + 1
+            # min() guards against rounding past read_radius in the unit conversion
+            current_radius = min(radii[k], input_halo["read_radius"])
+            n_sphere = int(counts[k])
+            mass_total = masses[k]
+            density = densities[k]
 
         # If we've reached the target density, we can try to compute halo properties
         max_physical_radius_mpc = (
             0.0  # Will store the largest physical radius requested by any calculation
         )
         if target_density is None or density <= target_density:
+
+            particle_data = None
+            shared_particle_data = None
+            if memory_budget is not None:
+                memory_budget.acquire(n_sphere)
+
+            # Find the particles in the sphere
+            idx = {}
+            for ptype in data:
+                pos = data[ptype]["Coordinates"]
+                idx[ptype] = mesh[ptype].query_radius_periodic(
+                    input_halo["cofp"], current_radius, pos, boxsize
+                )
 
             # Extract particles in this halo
             particle_data = {}
@@ -182,6 +246,9 @@ def process_single_halo(
                     for nr, key in enumerate(shared_keys)
                     if nr > prop_nr and not halo_prop_done[nr]
                 )
+
+            if memory_budget is not None:
+                memory_budget.sample_memory()
 
             # If we computed all of the properties, we're done with this halo
             if np.all(halo_prop_done):
@@ -354,6 +421,9 @@ def process_halos(
     boxsize,
     halo_arrays,
     results,
+    max_active_ranks=None,
+    memory_budget_fraction=0.0,
+    memory_bytes_per_particle=200.0,
 ):
     """
     This uses all of the MPI ranks on one compute node to compute halo properties
@@ -368,6 +438,15 @@ def process_halos(
 
     If a halo can't be processed because we didn't read enough particles,
     its read_radius is doubled but no entry is generated in the output.
+
+    If max_active_ranks is set, only the first max_active_ranks ranks take
+    halos and the rest wait. This limits how many halos are held in memory on
+    the node at once.
+
+    If memory_budget_fraction > 0, each rank reserves memory_bytes_per_particle
+    times the number of particles in a halo's sphere from a budget of that
+    fraction of the node's available memory before copying the particles, and
+    waits if there is not enough left (see memory_budget.py).
     """
     # Compute density threshold at this redshift in comoving units:
     # This determines the size of the sphere we use for all other SO quantities.
@@ -399,6 +478,12 @@ def process_halos(
         next_task.full[0] = 0
     next_task.sync()
 
+    memory_budget = HaloMemoryBudget(
+        comm, memory_budget_fraction, memory_bytes_per_particle
+    )
+    if not memory_budget.enabled:
+        memory_budget = None
+
     # Start the clock
     comm.barrier()
     t0_all = time.time()
@@ -412,7 +497,8 @@ def process_halos(
     nr_done_this_rank = 0
     nr_halos_this_rank_guess = int(nr_halos_left / comm.Get_size() * 1.5)
     task_time = 0.0
-    while True:
+    is_active = (max_active_ranks is None) or (comm.Get_rank() < max_active_ranks)
+    while is_active:
 
         # Check memory usage
         if comm.Get_rank() == 0:
@@ -453,7 +539,10 @@ def process_halos(
                     input_halo,
                     target_density if input_halo["is_central"] == 1 else None,
                     shared_keys,
+                    memory_budget,
                 )
+                if memory_budget is not None:
+                    memory_budget.release()
                 if halo_result is not None:
                     # Store results and flag this halo as done
                     results.append(halo_result)
@@ -487,6 +576,11 @@ def process_halos(
     # Free the shared task counter
     next_task.free()
 
+    budget_stats = None
+    if memory_budget is not None:
+        budget_stats = memory_budget.finish()
+        min_free_mem_gb = min(min_free_mem_gb, budget_stats["min_free_gb"])
+
     # Count halos left to do
     comm.barrier()
     nr_halos_left = comm.allreduce(np.sum(halo_arrays["done"].local.value == 0))
@@ -501,4 +595,5 @@ def process_halos(
         nr_halos_left,
         comm.allreduce(nr_done_this_rank),
         min_free_mem_gb,
+        budget_stats,
     )

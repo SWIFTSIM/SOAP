@@ -116,9 +116,15 @@ def spatial_sort(halo_cofp, halo_index, cellgrid, comm):
     # centres can be in slightly different units (e.g. swift_mpc instead
     # of snap_length), and floor division with mixed units can put halos
     # which lie on a cell boundary in the wrong cell.
-    cell_size = cellgrid.cell_size
-    cell_indices = halo_cofp.to(cell_size.units).value // cell_size.value
-    cell_indices = cell_indices.astype("int64")
+    cell_indices = np.floor(
+        ((halo_cofp - cellgrid.grid_origin) / cellgrid.cell_size)
+        .to("dimensionless")
+        .value
+    ).astype("int64")
+    if not cellgrid.grid_is_periodic:
+        cell_indices = np.clip(
+            cell_indices, 0, np.asarray(cellgrid.dimension, dtype=np.int64) - 1
+        )
     assert cellgrid.dimension[0] >= cellgrid.dimension[1] >= cellgrid.dimension[2]
     # Assert that all halos are within the box
     if cell_indices.shape[0] > 0:
@@ -847,7 +853,6 @@ def combine_chunks(
             ("Progenitor", args.snapshot_nr - 1),
             ("Descendant", args.snapshot_nr + 1),
         ]:
-
             # Set the default value
             prev_index = -1 * np.ones(order.shape[0], dtype=np.int32)
             descendant_type = -1 * np.ones(order.shape[0], dtype=np.int32)
