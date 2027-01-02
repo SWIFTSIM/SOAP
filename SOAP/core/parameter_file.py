@@ -82,6 +82,8 @@ _ALLOWED_KEYS = {
         "cold_dense_gas_filter",
         "separate_chunks",
         "max_ranks_repeat_pass",
+        "halo_memory_budget_fraction",
+        "halo_memory_bytes_per_particle",
     },
 }
 

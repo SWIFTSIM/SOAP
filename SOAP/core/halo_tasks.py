@@ -6,6 +6,7 @@ import numpy as np
 import unyt
 
 from SOAP.core import memory_use, shared_array
+from SOAP.core.memory_budget import HaloMemoryBudget
 from SOAP.core.shared_particle_data import ParticleDataCache
 from SOAP.core.dataset_names import mass_dataset, ptypes_for_so_masses
 from SOAP.particle_selection.halo_properties import SearchRadiusTooSmallError
@@ -32,6 +33,7 @@ def process_single_halo(
     input_halo,
     target_density,
     shared_keys=None,
+    memory_budget=None,
 ):
     """
     This computes properties for one halo and runs on a single
@@ -73,6 +75,8 @@ def process_single_halo(
 
     # Loop until we fall below the required density
     current_radius = input_halo["search_radius"]
+    particle_data = None
+    shared_particle_data = None
     while True:
         timings["n_loop"] = timings.get("n_loop", 0) + 1
 
@@ -103,6 +107,11 @@ def process_single_halo(
             0.0  # Will store the largest physical radius requested by any calculation
         )
         if target_density is None or density <= target_density:
+
+            particle_data = None
+            shared_particle_data = None
+            if memory_budget is not None:
+                memory_budget.acquire(sum(len(i) for i in idx.values()))
 
             # Extract particles in this halo
             particle_data = {}
@@ -182,6 +191,9 @@ def process_single_halo(
                     for nr, key in enumerate(shared_keys)
                     if nr > prop_nr and not halo_prop_done[nr]
                 )
+
+            if memory_budget is not None:
+                memory_budget.sample_memory()
 
             # If we computed all of the properties, we're done with this halo
             if np.all(halo_prop_done):
@@ -355,6 +367,8 @@ def process_halos(
     halo_arrays,
     results,
     max_active_ranks=None,
+    memory_budget_fraction=0.0,
+    memory_bytes_per_particle=200.0,
 ):
     """
     This uses all of the MPI ranks on one compute node to compute halo properties
@@ -373,6 +387,11 @@ def process_halos(
     If max_active_ranks is set, only the first max_active_ranks ranks take
     halos and the rest wait. This limits how many halos are held in memory on
     the node at once.
+
+    If memory_budget_fraction > 0, each rank reserves memory_bytes_per_particle
+    times the number of particles in a halo's sphere from a budget of that
+    fraction of the node's available memory before copying the particles, and
+    waits if there is not enough left (see memory_budget.py).
     """
     # Compute density threshold at this redshift in comoving units:
     # This determines the size of the sphere we use for all other SO quantities.
@@ -403,6 +422,12 @@ def process_halos(
     if comm.Get_rank() == 0:
         next_task.full[0] = 0
     next_task.sync()
+
+    memory_budget = HaloMemoryBudget(
+        comm, memory_budget_fraction, memory_bytes_per_particle
+    )
+    if not memory_budget.enabled:
+        memory_budget = None
 
     # Start the clock
     comm.barrier()
@@ -459,7 +484,10 @@ def process_halos(
                     input_halo,
                     target_density if input_halo["is_central"] == 1 else None,
                     shared_keys,
+                    memory_budget,
                 )
+                if memory_budget is not None:
+                    memory_budget.release()
                 if halo_result is not None:
                     # Store results and flag this halo as done
                     results.append(halo_result)
@@ -493,6 +521,11 @@ def process_halos(
     # Free the shared task counter
     next_task.free()
 
+    budget_stats = None
+    if memory_budget is not None:
+        budget_stats = memory_budget.finish()
+        min_free_mem_gb = min(min_free_mem_gb, budget_stats["min_free_gb"])
+
     # Count halos left to do
     comm.barrier()
     nr_halos_left = comm.allreduce(np.sum(halo_arrays["done"].local.value == 0))
@@ -507,4 +540,5 @@ def process_halos(
         nr_halos_left,
         comm.allreduce(nr_done_this_rank),
         min_free_mem_gb,
+        budget_stats,
     )
