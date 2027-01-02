@@ -22,6 +22,26 @@ READ_RADIUS_FACTOR = 1.5
 REPORT_RADIUS = 20.0
 
 
+def sphere_profile(mesh, data, centre, radii, boxsize, snap_mass):
+    """
+    Return the number of particles of all types, and the mass of the types
+    used for SO masses, within each of the increasing radii of centre.
+    """
+    counts = np.zeros(len(radii), dtype=np.int64)
+    masses = unyt.unyt_array(np.zeros(len(radii)), units=snap_mass)
+    for ptype in data:
+        mass = None
+        if ptype in ptypes_for_so_masses:
+            mass = data[ptype][mass_dataset(ptype)]
+        c, m = mesh[ptype].enclosed_profile_periodic(
+            centre, radii, data[ptype]["Coordinates"], boxsize, mass
+        )
+        counts += c
+        if m is not None:
+            masses += m
+    return counts, masses
+
+
 def process_single_halo(
     mesh,
     unit_registry,
@@ -87,20 +107,47 @@ def process_single_halo(
                 f"Halo index={input_halo['index']} has large search radius {current_radius}"
             )
 
-        # Find the mass within the search radius
-        mass_total = unyt.unyt_quantity(0.0, units=snap_mass)
-        idx = {}
-        for ptype in data:
-            pos = data[ptype]["Coordinates"]
-            idx[ptype] = mesh[ptype].query_radius_periodic(
-                input_halo["cofp"], current_radius, pos, boxsize
-            )
-            if ptype in ptypes_for_so_masses:
-                mass = data[ptype][mass_dataset(ptype)]
-                mass_total += np.sum(mass.full[idx[ptype]], dtype=float)
+        # Find the mass and number of particles within the search radius. This
+        # doesn't build index arrays, so its memory use doesn't grow with the
+        # size of the sphere.
+        radii = unyt.unyt_array([current_radius.value], units=current_radius.units)
+        n_sphere, mass_in_radii = sphere_profile(
+            mesh, data, input_halo["cofp"], radii, boxsize, snap_mass
+        )
+        n_sphere = int(n_sphere[0])
+        mass_total = mass_in_radii[0]
 
         # Find mean density in the search radius
         density = mass_total / (4.0 / 3.0 * np.pi * current_radius**3)
+
+        # If the density is too high, find in one pass over the region in memory
+        # the first radius in the sequence the loop below would try (growing by
+        # SEARCH_RADIUS_FACTOR up to read_radius) at which it is low enough,
+        # instead of querying every radius in turn.
+        if (
+            target_density is not None
+            and density > target_density
+            and current_radius < input_halo["read_radius"]
+        ):
+            read_radius = input_halo["read_radius"].to(current_radius.units)
+            trial = []
+            r = current_radius.value
+            while r < read_radius.value:
+                r = min(r * SEARCH_RADIUS_FACTOR, read_radius.value)
+                trial.append(r)
+            radii = unyt.unyt_array(trial, units=current_radius.units)
+            counts, masses = sphere_profile(
+                mesh, data, input_halo["cofp"], radii, boxsize, snap_mass
+            )
+            densities = masses / (4.0 / 3.0 * np.pi * radii**3)
+            below = np.nonzero(densities <= target_density)[0]
+            k = below[0] if len(below) > 0 else len(trial) - 1
+            timings["n_loop"] += k + 1
+            # min() guards against rounding past read_radius in the unit conversion
+            current_radius = min(radii[k], input_halo["read_radius"])
+            n_sphere = int(counts[k])
+            mass_total = masses[k]
+            density = densities[k]
 
         # If we've reached the target density, we can try to compute halo properties
         max_physical_radius_mpc = (
@@ -111,7 +158,15 @@ def process_single_halo(
             particle_data = None
             shared_particle_data = None
             if memory_budget is not None:
-                memory_budget.acquire(sum(len(i) for i in idx.values()))
+                memory_budget.acquire(n_sphere)
+
+            # Find the particles in the sphere
+            idx = {}
+            for ptype in data:
+                pos = data[ptype]["Coordinates"]
+                idx[ptype] = mesh[ptype].query_radius_periodic(
+                    input_halo["cofp"], current_radius, pos, boxsize
+                )
 
             # Extract particles in this halo
             particle_data = {}

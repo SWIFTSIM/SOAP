@@ -119,28 +119,11 @@ class SharedMesh:
             self.cell_offset.free()
             self.sort_idx.free()
 
-    def query_radius_periodic(self, centre, radius, pos, boxsize):
+    def _cell_coords_periodic(self, centre, radius, boxsize):
         """
-        Return indexes of particles which are in a sphere defined by
-        centre and radius. pos should be the coordinates used to build
-        the mesh. This can be called independently on different MPI ranks
-        since it only reads the shared data.
-
-        This version takes the periodic boundary into account in the sense
-        that it will return a particle's index if any periodic copy of that
-        particle is in the specified region.
+        Return, for each dimension, the set of mesh cell coordinates which
+        overlap any periodic copy of the sphere defined by centre and radius.
         """
-
-        # If there are no particles on any rank, we have nothing to do
-        if self.empty:
-            return np.ndarray(0, dtype=int)
-
-        def periodic_distance_squared(pos, centre):
-            dr = pos - centre[None, :]
-            dr[dr > 0.5 * boxsize] -= boxsize
-            dr[dr < -0.5 * boxsize] += boxsize
-            return np.sum(dr**2, axis=1)
-
         # Find the coordinates in the grid to search in each dimension. Here we deal with the
         # periodic box by also considering periodic copies of the search centre and radius.
         cell_coords = [set() for _ in range(3)]
@@ -177,6 +160,31 @@ class SharedMesh:
                 for cell_nr in range(min_idx, max_idx + 1):
                     if cell_nr >= 0 and cell_nr < self.resolution:
                         cell_coords[dim].add(cell_nr)
+        return cell_coords
+
+    def query_radius_periodic(self, centre, radius, pos, boxsize):
+        """
+        Return indexes of particles which are in a sphere defined by
+        centre and radius. pos should be the coordinates used to build
+        the mesh. This can be called independently on different MPI ranks
+        since it only reads the shared data.
+
+        This version takes the periodic boundary into account in the sense
+        that it will return a particle's index if any periodic copy of that
+        particle is in the specified region.
+        """
+
+        # If there are no particles on any rank, we have nothing to do
+        if self.empty:
+            return np.ndarray(0, dtype=int)
+
+        def periodic_distance_squared(pos, centre):
+            dr = pos - centre[None, :]
+            dr[dr > 0.5 * boxsize] -= boxsize
+            dr[dr < -0.5 * boxsize] += boxsize
+            return np.sum(dr**2, axis=1)
+
+        cell_coords = self._cell_coords_periodic(centre, radius, boxsize)
 
         # Get the indexes of particles in the required cells
         idx = []
@@ -198,3 +206,63 @@ class SharedMesh:
             return np.concatenate(idx)
         else:
             return np.ndarray(0, dtype=int)
+
+    def enclosed_profile_periodic(self, centre, radii, pos, boxsize, mass=None):
+        """
+        Return the number of particles, and their total mass if mass is given,
+        within each of the (increasing) radii of centre, using the same
+        periodic distance as query_radius_periodic. Unlike that method this
+        never holds more than one mesh cell's worth of temporary arrays, so
+        its memory use does not grow with the size of the sphere.
+
+        Returns (counts, masses): counts is an int64 array and masses a unyt
+        array in the units of mass (None if mass is None), both of len(radii).
+        """
+        nr_radii = len(radii)
+        counts = np.zeros(nr_radii, dtype=np.int64)
+        masses = np.zeros(nr_radii, dtype=float)
+        if self.empty or nr_radii == 0:
+            return counts, (None if mass is None else masses * mass.full.units)
+
+        # Work in plain arrays in the units of the particle coordinates
+        units = pos.full.units
+        centre_v = centre.to(units).value.astype(float)
+        radii_v = radii.to(units).value.astype(float)
+        box_v = float(boxsize.to(units).value)
+        assert np.all(np.diff(radii_v) >= 0)
+        r2_edges = radii_v**2
+        pos_v = pos.full.view(np.ndarray)
+        mass_v = None if mass is None else mass.full.view(np.ndarray)
+
+        cell_coords = self._cell_coords_periodic(centre, radii[-1], boxsize)
+        for k in cell_coords[2]:
+            for j in cell_coords[1]:
+                for i in cell_coords[0]:
+                    cell_nr = i + self.resolution * j + (self.resolution**2) * k
+                    start = self.cell_offset.full[cell_nr]
+                    count = self.cell_count.full[cell_nr]
+                    if count == 0:
+                        continue
+                    idx_in_cell = self.sort_idx.full[start : start + count]
+                    dr = pos_v[idx_in_cell, :] - centre_v[None, :]
+                    dr[dr > 0.5 * box_v] -= box_v
+                    dr[dr < -0.5 * box_v] += box_v
+                    r2 = np.sum(dr**2, axis=1)
+                    del dr
+                    # Index of the smallest radius which contains each particle
+                    bin_nr = np.searchsorted(r2_edges, r2, side="left")
+                    inside = bin_nr < nr_radii
+                    if not np.any(inside):
+                        continue
+                    bin_nr = bin_nr[inside]
+                    counts += np.bincount(bin_nr, minlength=nr_radii)
+                    if mass_v is not None:
+                        masses += np.bincount(
+                            bin_nr,
+                            weights=mass_v[idx_in_cell[inside]].astype(float),
+                            minlength=nr_radii,
+                        )
+
+        counts = np.cumsum(counts)
+        masses = np.cumsum(masses)
+        return counts, (None if mass is None else masses * mass.full.units)
